@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resource Engine Team 4 — Live Telemetry &amp; OS Workload Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .pulse-dot {
+      animation: pulseDot 1.5s ease-in-out infinite;
+    }
+    .bar-smooth {
+      transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .log-scroll::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    .log-scroll::-webkit-scrollbar-track {
+      background: #020617;
+    }
+    .log-scroll::-webkit-scrollbar-thumb {
+      background: #1e293b;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen antialiased selection:bg-cyan-500/30">
+
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+
+    <!-- Top Control Bar -->
+    <header class="bg-slate-900/90 border border-slate-800 rounded-xl p-4 shadow-lg space-y-4">
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div class="space-y-1.5">
+          <div class="flex flex-wrap items-center gap-3">
+            <h1 class="text-lg sm:text-xl font-bold tracking-tight text-white">
+              Resource Engine <span class="text-cyan-400">Team 4</span>
+            </h1>
+            <span id="status-badge"
+              class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              <span id="status-dot" class="w-2 h-2 rounded-full bg-emerald-400 pulse-dot"></span>
+              <span id="status-text">ONLINE · C++17 WIN32 + WINSOCK2 + MYSQL</span>
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs font-mono text-slate-400">
+            <span>HOST CPUs: <strong id="host-cpus" class="text-slate-200">--</strong></span>
+            <span>HOST CPU BUSY: <strong id="host-cpu-busy" class="text-cyan-300">--%</strong></span>
+            <span>HOST RAM FREE: <strong id="host-ram" class="text-emerald-300">-- / -- MB</strong></span>
+            <span>QUEUE DEPTH: <strong id="queue-depth" class="text-amber-300">0</strong></span>
+            <span>DB: <strong id="db-status" class="text-slate-200">--</strong></span>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button id="btn-toggle-submit" type="button"
+            class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white transition shadow-sm cursor-pointer">
+            + Submit Single Workload
+          </button>
+          <button id="btn-inject-batch" type="button"
+            class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition shadow-sm cursor-pointer">
+            Inject Mixed Batch (8 Tasks)
+          </button>
+          <button id="btn-sample-host" type="button"
+            class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition cursor-pointer">
+            Sample Live Host Load
+          </button>
+        </div>
+      </div>
+
+      <!-- Collapsible Single Workload Form -->
+      <form id="single-workload-form"
+        class="hidden pt-3 border-t border-slate-800 grid grid-cols-2 sm:grid-cols-5 gap-3 items-end">
+        <div>
+          <label for="inp-cpu" class="block text-[11px] font-mono text-slate-400 mb-1">CPU Threads</label>
+          <input id="inp-cpu" type="number" min="1" max="64" value="2" required
+            class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-500" />
+        </div>
+        <div>
+          <label for="inp-ram" class="block text-[11px] font-mono text-slate-400 mb-1">RAM (MB)</label>
+          <input id="inp-ram" type="number" min="16" max="16384" step="16" value="256" required
+            class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-500" />
+        </div>
+        <div>
+          <label for="inp-dur" class="block text-[11px] font-mono text-slate-400 mb-1">Duration (sec)</label>
+          <input id="inp-dur" type="number" min="1" max="120" value="6" required
+            class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-500" />
+        </div>
+        <div>
+          <label for="inp-dep" class="block text-[11px] font-mono text-slate-400 mb-1">Parent Dep ID (0 = none)</label>
+          <input id="inp-dep" type="number" min="0" value="0"
+            class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-500" />
+        </div>
+        <div class="col-span-2 sm:col-span-1 flex gap-2">
+          <button type="submit"
+            class="w-full px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition cursor-pointer">
+            Queue Workload
+          </button>
+        </div>
+      </form>
+
+      <div id="action-toast" class="hidden text-xs font-mono px-3 py-2 rounded-lg border"></div>
+    </header>
+
+    <!-- KPI Cards Row -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400 font-medium">
+          <span>Fragmentation Index (&Phi;)</span>
+          <span class="font-mono text-cyan-400">0.00 – 1.00</span>
+        </div>
+        <div id="kpi-frag" class="mt-2 text-2xl font-bold font-mono text-white">0.000</div>
+        <div class="mt-2 w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+          <div id="kpi-frag-bar" class="h-full bg-cyan-400 bar-smooth" style="width: 0%"></div>
+        </div>
+        <div class="mt-1.5 text-[11px] text-slate-500 font-mono">External capacity split across nodes</div>
+      </div>
+
+      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400 font-medium">
+          <span>Stranded RAM / CPU</span>
+          <span class="font-mono text-amber-400">LOCKED SLACK</span>
+        </div>
+        <div id="kpi-stranded" class="mt-2 text-2xl font-bold font-mono text-amber-300">0 MB / 0 CPU</div>
+        <div id="kpi-pool-free" class="mt-2 text-[11px] text-slate-400 font-mono">Pool Free: -- MB / -- CPU</div>
+      </div>
+
+      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400 font-medium">
+          <span>Active Child Processes</span>
+          <span class="font-mono text-emerald-400">LIVE OS PIDs</span>
+        </div>
+        <div id="kpi-active-procs" class="mt-2 text-2xl font-bold font-mono text-emerald-300">0 / 3</div>
+        <div id="kpi-active-pids" class="mt-2 text-[11px] text-slate-400 font-mono truncate">PIDs: none</div>
+      </div>
+
+      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
+        <div class="flex items-center justify-between text-xs text-slate-400 font-medium">
+          <span>Average TCP RTT</span>
+          <span class="font-mono text-indigo-400">LOOPBACK</span>
+        </div>
+        <div id="kpi-rtt" class="mt-2 text-2xl font-bold font-mono text-indigo-300">0.0 ms</div>
+        <div id="kpi-completed" class="mt-2 text-[11px] text-slate-400 font-mono">Completed: 0 | Rejected: 0</div>
+      </div>
+    </section>
+
+    <!-- BFD vs Round-Robin Baseline Comparison (FR08-FR10) -->
+    <section class="bg-slate-900/90 border border-slate-800 rounded-xl p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold text-white uppercase tracking-wider">
+            BFD + 1-Hop Locality vs. Round-Robin Baseline
+          </h2>
+          <p class="text-xs text-slate-400">
+            Live shadow Round-Robin comparison tracking Fragmentation (&Phi;), Stranded Capacity, and IPC Hop Distance
+          </p>
+        </div>
+        <span id="cmp-advantage-badge"
+          class="px-3 py-1 rounded-full text-xs font-mono font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+          Waiting for workload samples...
+        </span>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <!-- BFD Card -->
+        <div class="bg-slate-950/80 border border-cyan-500/30 rounded-xl p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-cyan-300 uppercase tracking-wide">Active: Best-Fit Decreasing (BFD + 1-Hop)</span>
+            <span id="cmp-bfd-live" class="text-xs font-mono text-white font-bold">&Phi; = 0.000</span>
+          </div>
+          <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+            <div id="cmp-bfd-bar" class="h-full bg-cyan-400 bar-smooth" style="width: 0%"></div>
+          </div>
+          <div class="grid grid-cols-3 gap-2 text-[11px] font-mono text-slate-400 pt-1">
+            <div>Avg &Phi;: <strong id="cmp-bfd-avg" class="text-slate-200">0.000</strong></div>
+            <div>Peak Strand: <strong id="cmp-bfd-strand" class="text-emerald-300">0 MB</strong></div>
+            <div>Avg Hops: <strong id="cmp-bfd-hops" class="text-cyan-300">0.00</strong></div>
+          </div>
+        </div>
+
+        <!-- Round-Robin Card -->
+        <div class="bg-slate-950/80 border border-amber-500/30 rounded-xl p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-amber-300 uppercase tracking-wide">Baseline: Shadow Round-Robin (FIFO)</span>
+            <span id="cmp-rr-live" class="text-xs font-mono text-white font-bold">&Phi; = 0.000</span>
+          </div>
+          <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+            <div id="cmp-rr-bar" class="h-full bg-amber-400 bar-smooth" style="width: 0%"></div>
+          </div>
+          <div class="grid grid-cols-3 gap-2 text-[11px] font-mono text-slate-400 pt-1">
+            <div>Avg &Phi;: <strong id="cmp-rr-avg" class="text-slate-200">0.000</strong></div>
+            <div>Peak Strand: <strong id="cmp-rr-strand" class="text-amber-300">0 MB</strong></div>
+            <div>Avg Hops: <strong id="cmp-rr-hops" class="text-amber-300">0.00</strong></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Node Topology & Live Utilization Matrix -->
+    <section class="bg-slate-900/90 border border-slate-800 rounded-xl p-4 space-y-4">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold text-white uppercase tracking-wider">
+            3-Node Cluster Topology &amp; Live Utilization Matrix
+          </h2>
+          <p class="text-xs text-slate-400">
+            1-Hop Adjacency Matrix: Node 1 &harr; Node 2 (1 hop), Node 2 &harr; Node 3 (1 hop), Node 1 &harr; Node 3 (2 hops)
+          </p>
+        </div>
+        <div class="flex items-center gap-2 text-[11px] font-mono text-slate-400 bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-lg">
+          <span class="text-cyan-400">N1 (:9001)</span>
+          <span>&mdash;[1 hop]&mdash;</span>
+          <span class="text-indigo-400 font-semibold">N2 (:9002 Hub)</span>
+          <span>&mdash;[1 hop]&mdash;</span>
+          <span class="text-emerald-400">N3 (:9003)</span>
+        </div>
+      </div>
+
+      <div id="nodes-grid" class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <!-- Populated dynamically by JS -->
+      </div>
+    </section>
+
+    <!-- Live ACID Audit Log Stream -->
+    <section class="bg-slate-900/90 border border-slate-800 rounded-xl p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <h2 class="text-sm font-semibold text-white uppercase tracking-wider">
+            Live ACID Audit Log Stream
+          </h2>
+          <span id="log-source-badge"
+            class="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-slate-300 border border-slate-700">
+            resource_db.allocation_logs
+          </span>
+        </div>
+        <span class="text-[11px] font-mono text-slate-500">Polling every 750ms · Latest 40 events</span>
+      </div>
+
+      <div class="bg-black/80 border border-slate-800 rounded-lg overflow-hidden">
+        <div class="overflow-x-auto max-h-96 overflow-y-auto log-scroll">
+          <table class="w-full text-left border-collapse font-mono text-xs">
+            <thead class="bg-slate-950 text-slate-400 sticky top-0 border-b border-slate-800">
+              <tr>
+                <th class="py-2 px-3">#</th>
+                <th class="py-2 px-3">WL / DEP</th>
+                <th class="py-2 px-3">NODE</th>
+                <th class="py-2 px-3">REQ</th>
+                <th class="py-2 px-3">STAGE</th>
+                <th class="py-2 px-3">STATUS</th>
+                <th class="py-2 px-3">RTT</th>
+                <th class="py-2 px-3">WORKER REPLY</th>
+                <th class="py-2 px-3">TIME</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody" class="divide-y divide-slate-900">
+              <tr>
+                <td colspan="9" class="py-6 text-center text-slate-500">Waiting for telemetry...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const NODE_META = {
+      1: { role: '25% Edge Node', hops: '0 / 1 / 2 hops', accent: 'cyan' },
+      2: { role: '25% · Central Hub', hops: '1 / 0 / 1 hops', accent: 'indigo' },
+      3: { role: '50% · High-Capacity', hops: '2 / 1 / 0 hops', accent: 'emerald' }
+    };
+
+    let lastClusterState = null;
+
+    function showToast(msg, ok = true) {
+      const el = document.getElementById('action-toast');
+      el.textContent = msg;
+      el.className = ok
+        ? 'text-xs font-mono px-3 py-2 rounded-lg border bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
+        : 'text-xs font-mono px-3 py-2 rounded-lg border bg-rose-950/60 border-rose-700/60 text-rose-300';
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => { el.classList.add('hidden'); }, 4500);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderNodes(nodes) {
+      const grid = document.getElementById('nodes-grid');
+      if (!nodes || nodes.length === 0) {
+        grid.innerHTML = '<div class="col-span-3 text-center text-slate-500 py-8 font-mono text-xs">No worker nodes reported.</div>';
+        return;
+      }
+
+      grid.innerHTML = nodes.map(n => {
+        const meta = NODE_META[n.id] || { role: 'Worker Node', hops: 'N/A', accent: 'cyan' };
+        const cpuPct = n.totalCpu > 0 ? Math.min(100, Math.round((n.usedCpu / n.totalCpu) * 100)) : 0;
+        const ramPct = n.totalRamMb > 0 ? Math.min(100, Math.round((n.usedRamMb / n.totalRamMb) * 100)) : 0;
+        const isBusy = n.activeWlId > 0;
+        const onlineBadge = n.connected
+          ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">ONLINE</span>'
+          : '<span class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">OFFLINE</span>';
+
+        const activeBlock = isBusy
+          ? `<div class="mt-3 p-2.5 rounded-lg bg-cyan-950/40 border border-cyan-500/30 flex items-center justify-between">
+               <div>
+                 <div class="text-[11px] font-mono text-cyan-300 font-semibold">RUNNING WL #${n.activeWlId}</div>
+                 <div class="text-[11px] font-mono text-slate-400">OS Child Process Active</div>
+               </div>
+               <div class="px-2.5 py-1 rounded bg-slate-950 border border-cyan-500/40 text-xs font-mono font-bold text-cyan-200">
+                 PID: ${n.activeChildPid > 0 ? n.activeChildPid : 'starting...'}
+               </div>
+             </div>`
+          : `<div class="mt-3 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between">
+               <span class="text-[11px] font-mono text-slate-500">STATUS: IDLE</span>
+               <span class="text-[11px] font-mono text-slate-600">PID: —</span>
+             </div>`;
+
+        return `
+          <div class="bg-slate-950/80 border ${isBusy ? 'border-cyan-500/50 shadow-cyan-950/40 shadow-md' : 'border-slate-800'} rounded-xl p-4 flex flex-col justify-between">
+            <div>
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <div class="flex items-center gap-2">
+                    <h3 class="text-base font-bold text-white">Node ${n.id}</h3>
+                    <span class="text-xs font-mono text-slate-400">:${n.port}</span>
+                  </div>
+                  <div class="text-xs text-slate-400 mt-0.5">${meta.role}</div>
+                </div>
+                ${onlineBadge}
+              </div>
+
+              <div class="mt-2 inline-block px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-400">
+                Hops (N1/N2/N3): <span class="text-slate-200">${meta.hops}</span>
+              </div>
+
+              <!-- CPU Bar -->
+              <div class="mt-3 space-y-1">
+                <div class="flex justify-between text-xs font-mono">
+                  <span class="text-slate-400">CPU</span>
+                  <span class="text-slate-200">${n.usedCpu} / ${n.totalCpu} cores (${cpuPct}%)</span>
+                </div>
+                <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                  <div class="h-full bg-cyan-400 bar-smooth" style="width: ${cpuPct}%"></div>
+                </div>
+              </div>
+
+              <!-- RAM Bar -->
+              <div class="mt-3 space-y-1">
+                <div class="flex justify-between text-xs font-mono">
+                  <span class="text-slate-400">RAM</span>
+                  <span class="text-slate-200">${n.usedRamMb} / ${n.totalRamMb} MB (${ramPct}%)</span>
+                </div>
+                <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                  <div class="h-full bg-emerald-400 bar-smooth" style="width: ${ramPct}%"></div>
+                </div>
+              </div>
+
+              ${activeBlock}
+            </div>
+
+            <div class="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px] font-mono text-slate-400">
+              <span>Done: <strong class="text-slate-200">${n.completedCount}</strong></span>
+              <span>Rej: <strong class="text-slate-200">${n.rejectedCount ?? 0}</strong></span>
+              <span>Avg RTT: <strong class="text-indigo-300">${Number(n.avgRttMs || 0).toFixed(1)} ms</strong></span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function stageBadge(stage, status) {
+      if (status === 'REJECTED') {
+        return '<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">REJECTED</span>';
+      }
+      if (status === 'ERR') {
+        return '<span class="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">ERR</span>';
+      }
+      if (stage === 'DISPATCHED') {
+        return '<span class="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">DISPATCHED</span>';
+      }
+      if (stage === 'COMPLETED') {
+        return '<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">COMPLETED</span>';
+      }
+      return `<span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">${escapeHtml(stage)}</span>`;
+    }
+
+    function statusTextClass(status) {
+      if (status === 'OK') return 'text-emerald-300';
+      if (status === 'REJECTED') return 'text-amber-300';
+      return 'text-rose-400 font-semibold';
+    }
+
+    function renderLogs(logs, source) {
+      const badge = document.getElementById('log-source-badge');
+      badge.textContent = source === 'mysql' ? 'MySQL · resource_db.allocation_logs' : 'Memory Ring Buffer (MySQL Offline)';
+
+      const tbody = document.getElementById('logs-tbody');
+      if (!logs || logs.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" class="py-6 text-center text-slate-500">No allocation events logged yet.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = logs.map(row => {
+        const depLabel = row.dep_workload_id > 0 ? `<span class="text-indigo-300">dep:${row.dep_workload_id}</span>` : '<span class="text-slate-600">—</span>';
+        const rttLabel = Number(row.rtt_ms || 0) > 0 ? `${Number(row.rtt_ms).toFixed(2)} ms` : '—';
+        return `
+          <tr class="hover:bg-slate-900/70 transition-colors">
+            <td class="py-1.5 px-3 text-slate-500">${row.log_id}</td>
+            <td class="py-1.5 px-3 text-slate-200 font-semibold">WL ${row.workload_id} <span class="font-normal">${depLabel}</span></td>
+            <td class="py-1.5 px-3 text-cyan-300">N${row.node_id}</td>
+            <td class="py-1.5 px-3 text-slate-300">${row.req_cpu}c / ${row.req_ram}M</td>
+            <td class="py-1.5 px-3">${stageBadge(row.stage, row.status)}</td>
+            <td class="py-1.5 px-3 ${statusTextClass(row.status)}">${escapeHtml(row.status)}</td>
+            <td class="py-1.5 px-3 text-indigo-300">${rttLabel}</td>
+            <td class="py-1.5 px-3 text-slate-300 max-w-md truncate" title="${escapeHtml(row.worker_reply)}">${escapeHtml(row.worker_reply)}</td>
+            <td class="py-1.5 px-3 text-slate-500 whitespace-nowrap">${escapeHtml(row.created_at)}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    async function pollClusterState() {
+      try {
+        const res = await fetch('/api/cluster/state', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        lastClusterState = data;
+
+        const host = data.host || {};
+        document.getElementById('host-cpus').textContent = host.logicalCpus ?? '--';
+        document.getElementById('host-cpu-busy').textContent = `${Number(host.cpuBusyPct || 0).toFixed(1)}%`;
+        document.getElementById('host-ram').textContent = `${host.availPhysMb ?? '--'} / ${host.totalPhysMb ?? '--'} MB`;
+        document.getElementById('queue-depth').textContent = data.queueDepth ?? 0;
+        document.getElementById('db-status').textContent = data.dbReady ? 'MySQL Connected' : 'Memory Fallback';
+
+        const statusBadge = document.getElementById('status-badge');
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+        statusBadge.className = 'inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        statusDot.className = 'w-2 h-2 rounded-full bg-emerald-400 pulse-dot';
+        statusText.textContent = data.dbReady
+          ? 'ONLINE · C++17 WIN32 + WINSOCK2 + MYSQL'
+          : 'ONLINE · C++17 WIN32 + WINSOCK2 + MEMLOG';
+
+        const frag = Number(data.fragmentationIndex || 0);
+        document.getElementById('kpi-frag').textContent = frag.toFixed(3);
+        document.getElementById('kpi-frag-bar').style.width = `${Math.min(100, Math.round(frag * 100))}%`;
+
+        document.getElementById('kpi-stranded').textContent = `${data.strandedRamMb ?? 0} MB / ${data.strandedCpu ?? 0} CPU`;
+        document.getElementById('kpi-pool-free').textContent = `Pool Free: ${data.freeRamMb ?? 0} MB / ${data.freeCpu ?? 0} CPU`;
+
+        const nodes = data.nodes || [];
+        const activeNodes = nodes.filter(n => n.activeWlId > 0);
+        const onlineNodes = nodes.filter(n => n.connected);
+        document.getElementById('kpi-active-procs').textContent = `${activeNodes.length} / ${onlineNodes.length}`;
+        const activePids = activeNodes.map(n => n.activeChildPid > 0 ? `N${n.id}:${n.activeChildPid}` : `N${n.id}:init`);
+        document.getElementById('kpi-active-pids').textContent = activePids.length > 0 ? `PIDs: ${activePids.join(', ')}` : 'PIDs: none';
+
+        document.getElementById('kpi-rtt').textContent = `${Number(data.avgClusterRttMs || 0).toFixed(1)} ms`;
+        document.getElementById('kpi-completed').textContent = `Completed: ${data.totalCompleted ?? 0} | Rejected: ${data.totalRejected ?? 0}`;
+
+        const cmp = data.comparison || {};
+        const bfd = cmp.bfd || {};
+        const rr = cmp.roundRobin || {};
+        const bfdLive = Number(bfd.liveFrag ?? frag);
+        const rrLive = Number(rr.liveFrag ?? 0);
+        const bfdAvg = Number(bfd.avgFrag ?? bfdLive);
+        const rrAvg = Number(rr.avgFrag ?? rrLive);
+
+        document.getElementById('cmp-bfd-live').textContent = `\u03A6 = ${bfdLive.toFixed(3)}`;
+        document.getElementById('cmp-bfd-bar').style.width = `${Math.min(100, Math.round(bfdAvg * 100))}%`;
+        document.getElementById('cmp-bfd-avg').textContent = bfdAvg.toFixed(3);
+        document.getElementById('cmp-bfd-strand').textContent = `${bfd.peakStrandedRamMb ?? 0} MB`;
+        document.getElementById('cmp-bfd-hops').textContent = Number(bfd.avgIpcHops || 0).toFixed(2);
+
+        document.getElementById('cmp-rr-live').textContent = `\u03A6 = ${rrLive.toFixed(3)}`;
+        document.getElementById('cmp-rr-bar').style.width = `${Math.min(100, Math.round(rrAvg * 100))}%`;
+        document.getElementById('cmp-rr-avg').textContent = rrAvg.toFixed(3);
+        document.getElementById('cmp-rr-strand').textContent = `${rr.peakStrandedRamMb ?? 0} MB`;
+        document.getElementById('cmp-rr-hops').textContent = Number(rr.avgIpcHops || 0).toFixed(2);
+
+        const advBadge = document.getElementById('cmp-advantage-badge');
+        const samples = Number(cmp.samples || 0);
+        const redPct = Number(cmp.fragReductionPct || 0);
+        if (samples === 0) {
+          advBadge.textContent = 'Waiting for workload samples...';
+        } else if (redPct >= 0) {
+          advBadge.textContent = `BFD Frag Advantage: -${redPct.toFixed(1)}% vs RR (${samples} ticks)`;
+        } else {
+          advBadge.textContent = `Frag Delta: +${Math.abs(redPct).toFixed(1)}% vs RR (${samples} ticks)`;
+        }
+
+        renderNodes(nodes);
+      } catch (err) {
+        const statusBadge = document.getElementById('status-badge');
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+        statusBadge.className = 'inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        statusDot.className = 'w-2 h-2 rounded-full bg-rose-400';
+        statusText.textContent = 'DISCONNECTED · WAITING FOR MASTER :8080';
+      }
+    }
+
+    async function pollLogs() {
+      try {
+        const res = await fetch('/api/logs', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const headerSource = res.headers.get('X-Log-Source');
+        if (Array.isArray(data)) {
+          renderLogs(data, headerSource || (lastClusterState && lastClusterState.dbReady ? 'mysql' : 'memory'));
+        } else {
+          renderLogs(data.logs || [], data.source || 'memory');
+        }
+      } catch (_) {
+        // Ignore transient poll errors while master restarts
+      }
+    }
+
+    document.getElementById('btn-toggle-submit').addEventListener('click', () => {
+      document.getElementById('single-workload-form').classList.toggle('hidden');
+    });
+
+    document.getElementById('single-workload-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const cpu = parseInt(document.getElementById('inp-cpu').value, 10) || 1;
+      const ram_mb = parseInt(document.getElementById('inp-ram').value, 10) || 64;
+      const duration_sec = parseInt(document.getElementById('inp-dur').value, 10) || 5;
+      const dep_id = parseInt(document.getElementById('inp-dep').value, 10) || 0;
+
+      try {
+        const res = await fetch('/api/workloads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workloads: [{ cpu, ram_mb, duration_sec, dep_id }] })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast(`Queued WL ${(data.workload_ids || []).join(', ')} (${cpu} CPU, ${ram_mb} MB, ${duration_sec}s, dep=${dep_id})`);
+        pollClusterState();
+        pollLogs();
+      } catch (err) {
+        showToast(`Submit failed: ${err.message}`, false);
+      }
+    });
+
+    document.getElementById('btn-inject-batch').addEventListener('click', async () => {
+      const nodes = (lastClusterState && lastClusterState.nodes) || [];
+      const maxCpu = Math.max(2, ...nodes.map(n => n.totalCpu || 1));
+      const minCpu = Math.max(1, Math.min(...nodes.map(n => n.totalCpu || 1)));
+      const maxRam = Math.max(256, ...nodes.map(n => n.totalRamMb || 256));
+      const smallRam = Math.max(64, Math.min(128, Math.floor(maxRam * 0.15)));
+      const medRam = Math.max(128, Math.floor(maxRam * 0.35));
+      const heavyRam = Math.max(256, Math.floor(maxRam * 0.60));
+
+      // Heterogeneous 8-task batch: CPU-heavy, RAM-heavy, small Best-Fit, and 1-hop IPC-dependent tasks
+      const workloads = [
+        { cpu: maxCpu, ram_mb: smallRam, duration_sec: 7, dep_id: 0 },
+        { cpu: 1, ram_mb: heavyRam, duration_sec: 7, dep_id: 0 },
+        { cpu: Math.max(1, Math.min(maxCpu, minCpu)), ram_mb: medRam, duration_sec: 6, dep_id: 0 },
+        { cpu: 1, ram_mb: smallRam, duration_sec: 5, dep_id: 0 },
+        { cpu: Math.max(1, Math.floor(maxCpu / 2)), ram_mb: medRam, duration_sec: 6, dep_id: 0 },
+        { cpu: 1, ram_mb: smallRam, duration_sec: 5, dep_index: 0 },
+        { cpu: 1, ram_mb: medRam, duration_sec: 5, dep_index: 1 },
+        { cpu: Math.max(1, minCpu), ram_mb: smallRam, duration_sec: 5, dep_index: 2 }
+      ];
+
+      try {
+        const res = await fetch('/api/workloads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workloads })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast(`Injected 8-task mixed batch: WLs ${(data.workload_ids || []).join(', ')}`);
+        pollClusterState();
+        pollLogs();
+      } catch (err) {
+        showToast(`Batch injection failed: ${err.message}`, false);
+      }
+    });
+
+    document.getElementById('btn-sample-host').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/sample', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast(`Sampled live host -> Queued WL ${data.workload_id} (${data.cpu} CPU, ${data.ram_mb} MB)`);
+        pollClusterState();
+        pollLogs();
+      } catch (err) {
+        showToast(`Sample failed: ${err.message}`, false);
+      }
+    });
+
+    pollClusterState();
+    pollLogs();
+    setInterval(() => {
+      pollClusterState();
+      pollLogs();
+    }, 750);
+  </script>
+</body>
+</html>
