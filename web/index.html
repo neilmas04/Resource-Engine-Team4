@@ -306,19 +306,27 @@
         const meta = NODE_META[n.id] || { role: 'Worker Node', hops: 'N/A', accent: 'cyan' };
         const cpuPct = n.totalCpu > 0 ? Math.min(100, Math.round((n.usedCpu / n.totalCpu) * 100)) : 0;
         const ramPct = n.totalRamMb > 0 ? Math.min(100, Math.round((n.usedRamMb / n.totalRamMb) * 100)) : 0;
-        const isBusy = n.activeWlId > 0;
+        const tasks = Array.isArray(n.activeTasks) && n.activeTasks.length > 0
+          ? n.activeTasks
+          : (n.activeWlId > 0 ? [{ wlId: n.activeWlId, pid: n.activeChildPid, reqCpu: n.usedCpu, reqRamMb: n.usedRamMb }] : []);
+        const isBusy = tasks.length > 0;
         const onlineBadge = n.connected
           ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">ONLINE</span>'
           : '<span class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">OFFLINE</span>';
 
         const activeBlock = isBusy
-          ? `<div class="mt-3 p-2.5 rounded-lg bg-cyan-950/40 border border-cyan-500/30 flex items-center justify-between">
-               <div>
-                 <div class="text-[11px] font-mono text-cyan-300 font-semibold">RUNNING WL #${n.activeWlId}</div>
-                 <div class="text-[11px] font-mono text-slate-400">OS Child Process Active</div>
+          ? `<div class="mt-3 p-2.5 rounded-lg bg-cyan-950/40 border border-cyan-500/30 space-y-1.5">
+               <div class="flex items-center justify-between text-[11px] font-mono">
+                 <span class="text-cyan-300 font-semibold">${tasks.length} PACKED OS TASK${tasks.length > 1 ? 'S' : ''}</span>
+                 <span class="text-slate-400">Multi-Slot Active</span>
                </div>
-               <div class="px-2.5 py-1 rounded bg-slate-950 border border-cyan-500/40 text-xs font-mono font-bold text-cyan-200">
-                 PID: ${n.activeChildPid > 0 ? n.activeChildPid : 'starting...'}
+               <div class="space-y-1 max-h-24 overflow-y-auto">
+                 ${tasks.map(t => `
+                   <div class="flex items-center justify-between px-2 py-1 rounded bg-slate-950/90 border border-cyan-500/25 text-[11px] font-mono">
+                     <span class="text-slate-200">WL #${t.wlId} <span class="text-slate-400">(${t.reqCpu}c/${t.reqRamMb}M)</span></span>
+                     <span class="font-bold text-cyan-200">PID: ${t.pid > 0 ? t.pid : 'init...'}</span>
+                   </div>
+                 `).join('')}
                </div>
              </div>`
           : `<div class="mt-3 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between">
@@ -461,10 +469,16 @@
         document.getElementById('kpi-pool-free').textContent = `Pool Free: ${data.freeRamMb ?? 0} MB / ${data.freeCpu ?? 0} CPU`;
 
         const nodes = data.nodes || [];
-        const activeNodes = nodes.filter(n => n.activeWlId > 0);
+        const allTasks = [];
+        nodes.forEach(n => {
+          const tList = Array.isArray(n.activeTasks) && n.activeTasks.length > 0
+            ? n.activeTasks
+            : (n.activeWlId > 0 ? [{ wlId: n.activeWlId, pid: n.activeChildPid }] : []);
+          tList.forEach(t => allTasks.push({ nodeId: n.id, pid: t.pid }));
+        });
         const onlineNodes = nodes.filter(n => n.connected);
-        document.getElementById('kpi-active-procs').textContent = `${activeNodes.length} / ${onlineNodes.length}`;
-        const activePids = activeNodes.map(n => n.activeChildPid > 0 ? `N${n.id}:${n.activeChildPid}` : `N${n.id}:init`);
+        document.getElementById('kpi-active-procs').textContent = `${allTasks.length} (${onlineNodes.length} nodes)`;
+        const activePids = allTasks.map(t => t.pid > 0 ? `N${t.nodeId}:${t.pid}` : `N${t.nodeId}:init`);
         document.getElementById('kpi-active-pids').textContent = activePids.length > 0 ? `PIDs: ${activePids.join(', ')}` : 'PIDs: none';
 
         document.getElementById('kpi-rtt').textContent = `${Number(data.avgClusterRttMs || 0).toFixed(1)} ms`;

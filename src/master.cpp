@@ -57,6 +57,13 @@ struct Workload {
     }
 };
 
+struct ActiveTask {
+    int wlId = 0;
+    DWORD pid = 0;
+    int reqCpu = 0;
+    int reqRamMb = 0;
+};
+
 struct WorkerNode {
     int id;
     int port;
@@ -66,6 +73,7 @@ struct WorkerNode {
     int freeRamMb;
     int activeWlId = 0;
     DWORD activeChildPid = 0;
+    std::vector<ActiveTask> activeTasks;
     unsigned long completedCount = 0;
     unsigned long rejectedCount = 0;
     double cumulativeRttMs = 0.0;
@@ -93,9 +101,12 @@ struct ClusterSharedState {
     std::vector<std::pair<int, int>>* placementHistory;
 };
 
-struct WorkerThreadArg {
+struct TaskExecArg {
     ClusterSharedState* state;
     size_t workerIndex;
+    Workload wl;
+    int workerId;
+    int workerPort;
 };
 
 struct HttpThreadArg {
@@ -177,6 +188,7 @@ std::atomic<int> gNextWorkloadId{1001};
 std::atomic<long long> gNextMemLogId{1};
 std::deque<AuditLogEntry> gLogRingBuffer;
 RoundRobinShadowState gRrShadow;
+std::vector<HANDLE> gTaskThreads;
 
 HMODULE gMySqlDll = nullptr;
 MYSQL* gMySqlConn = nullptr;
@@ -468,15 +480,26 @@ int findClusterIndexByIdLocked(const std::vector<WorkerNode>& cluster, int nodeI
     return -1;
 }
 
-bool isBestCandidateForWorkerLocked(const Workload& wl,
-                                    size_t workerIndex,
-                                    const std::vector<WorkerNode>& cluster,
-                                    const std::vector<std::pair<int, int>>& placementHistory,
-                                    bool allowFallback = true) {
-    const WorkerNode& candidate = cluster[workerIndex];
-    if (!candidate.connected || candidate.activeWlId != 0) return false;
-    if (candidate.freeCpu < wl.reqCpu || candidate.freeRamMb < wl.reqRamMb) return false;
+void syncWorkerHeadAliasesLocked(WorkerNode& node) {
+    if (node.activeTasks.empty()) {
+        node.activeWlId = 0;
+        node.activeChildPid = 0;
+    } else {
+        node.activeWlId = node.activeTasks.front().wlId;
+        node.activeChildPid = 0;
+        for (const auto& t : node.activeTasks) {
+            if (t.pid > 0) {
+                node.activeChildPid = t.pid;
+                break;
+            }
+        }
+    }
+}
 
+int selectBestNodeIndexLocked(const Workload& wl,
+                              const std::vector<WorkerNode>& cluster,
+                              const std::vector<std::pair<int, int>>& placementHistory,
+                              bool allowFallback = true) {
     int bestNodeIndex = -1;
     long long minRemainingCapacity = 100000000000LL;
 
@@ -492,7 +515,7 @@ bool isBestCandidateForWorkerLocked(const Workload& wl,
     }
 
     for (size_t i = 0; i < cluster.size(); ++i) {
-        if (!cluster[i].connected || cluster[i].activeWlId != 0) continue;
+        if (!cluster[i].connected) continue;
 
         if (requiredNodeId != -1 && cluster[i].id != requiredNodeId) {
             if (parentClusterIdx >= 0 && parentClusterIdx < 3 && i < 3) {
@@ -519,16 +542,15 @@ bool isBestCandidateForWorkerLocked(const Workload& wl,
     }
 
     if (bestNodeIndex == -1 && requiredNodeId != -1 && allowFallback) {
-        return isBestCandidateForWorkerLocked(wl, workerIndex, cluster, placementHistory, false);
+        return selectBestNodeIndexLocked(wl, cluster, placementHistory, false);
     }
 
-    return bestNodeIndex == static_cast<int>(workerIndex);
+    return bestNodeIndex;
 }
 
-bool anyIdleNodeCanRunLocked(const Workload& wl, const std::vector<WorkerNode>& cluster) {
+bool anyNodeCanFitLocked(const Workload& wl, const std::vector<WorkerNode>& cluster) {
     for (const auto& n : cluster) {
-        if (n.connected && n.activeWlId == 0 &&
-            n.freeCpu >= wl.reqCpu && n.freeRamMb >= wl.reqRamMb) {
+        if (n.connected && n.freeCpu >= wl.reqCpu && n.freeRamMb >= wl.reqRamMb) {
             return true;
         }
     }
@@ -634,8 +656,16 @@ void printClusterStatusLocked(const HostTelemetry& liveHost,
                   << (n.connected ? "ONLINE" : "OFFLINE") << "] "
                   << "CPU: " << usedCpu << "/" << n.totalCpu << " (" << n.freeCpu << " free) | "
                   << "RAM: " << usedRam << "/" << n.totalRamMb << " MB (" << n.freeRamMb << " free) | "
-                  << "ActiveWL=" << n.activeWlId << " (PID=" << n.activeChildPid << ") | "
-                  << "Done=" << n.completedCount << " | AvgRTT=" << std::setprecision(1) << avgRtt << "ms\n";
+                  << "Active=" << n.activeTasks.size();
+        if (!n.activeTasks.empty()) {
+            std::cout << " [";
+            for (size_t k = 0; k < n.activeTasks.size(); ++k) {
+                if (k > 0) std::cout << ", ";
+                std::cout << "WL=" << n.activeTasks[k].wlId << "(PID=" << n.activeTasks[k].pid << ")";
+            }
+            std::cout << "]";
+        }
+        std::cout << " | Done=" << n.completedCount << " | AvgRTT=" << std::setprecision(1) << avgRtt << "ms\n";
     }
 
     double cpuUtil = (totalCpuAll > 0) ? (100.0 * usedCpuAll / totalCpuAll) : 0.0;
@@ -649,8 +679,8 @@ void printClusterStatusLocked(const HostTelemetry& liveHost,
 ClusterMetricsSummary computeClusterMetricsLocked(const std::vector<WorkerNode>& nodes,
                                                   const Workload* headWorkload) {
     ClusterMetricsSummary m{};
-    int maxIdleFreeCpu = 0;
-    int maxIdleFreeRamMb = 0;
+    int maxNodeFreeCpu = 0;
+    int maxNodeFreeRamMb = 0;
 
     for (const auto& n : nodes) {
         if (!n.connected) continue;
@@ -664,31 +694,34 @@ ClusterMetricsSummary computeClusterMetricsLocked(const std::vector<WorkerNode>&
         m.freeRamMb += n.freeRamMb;
         m.usedRamMb += nUsedRam;
 
-        if (n.activeWlId == 0) {
-            if (n.freeCpu > maxIdleFreeCpu) maxIdleFreeCpu = n.freeCpu;
-            if (n.freeRamMb > maxIdleFreeRamMb) maxIdleFreeRamMb = n.freeRamMb;
-        } else {
-            m.strandedCpu += n.freeCpu;
+        if (n.freeCpu > maxNodeFreeCpu) maxNodeFreeCpu = n.freeCpu;
+        if (n.freeRamMb > maxNodeFreeRamMb) maxNodeFreeRamMb = n.freeRamMb;
+
+        // Dimensionally stranded capacity: one resource is exhausted while the other remains unusable.
+        if (n.freeCpu == 0 && n.freeRamMb > 0) {
             m.strandedRamMb += n.freeRamMb;
+        } else if (n.freeRamMb == 0 && n.freeCpu > 0) {
+            m.strandedCpu += n.freeCpu;
         }
     }
 
     if (headWorkload != nullptr) {
         for (const auto& n : nodes) {
-            if (n.connected && n.activeWlId == 0) {
-                if (n.freeCpu < headWorkload->reqCpu || n.freeRamMb < headWorkload->reqRamMb) {
-                    m.strandedCpu += n.freeCpu;
-                    m.strandedRamMb += n.freeRamMb;
-                }
+            if (!n.connected) continue;
+            bool alreadyDimensionallyStranded = (n.freeCpu == 0 || n.freeRamMb == 0);
+            if (!alreadyDimensionallyStranded &&
+                (n.freeCpu < headWorkload->reqCpu || n.freeRamMb < headWorkload->reqRamMb)) {
+                m.strandedCpu += n.freeCpu;
+                m.strandedRamMb += n.freeRamMb;
             }
         }
     }
 
     double ramFrag = (m.freeRamMb > 0)
-        ? (1.0 - static_cast<double>(maxIdleFreeRamMb) / static_cast<double>(m.freeRamMb))
+        ? (1.0 - static_cast<double>(maxNodeFreeRamMb) / static_cast<double>(m.freeRamMb))
         : 0.0;
     double cpuFrag = (m.freeCpu > 0)
-        ? (1.0 - static_cast<double>(maxIdleFreeCpu) / static_cast<double>(m.freeCpu))
+        ? (1.0 - static_cast<double>(maxNodeFreeCpu) / static_cast<double>(m.freeCpu))
         : 0.0;
     m.fragmentationIndex = 0.5 * (ramFrag + cpuFrag);
     if (m.fragmentationIndex < 0.0) m.fragmentationIndex = 0.0;
@@ -719,6 +752,7 @@ void stepRoundRobinShadowLocked(const std::vector<WorkerNode>& liveCluster) {
             n.freeRamMb = n.totalRamMb;
             n.activeWlId = 0;
             n.activeChildPid = 0;
+            n.activeTasks.clear();
             n.completedCount = 0;
             n.rejectedCount = 0;
             n.cumulativeRttMs = 0.0;
@@ -737,7 +771,13 @@ void stepRoundRobinShadowLocked(const std::vector<WorkerNode>& liveCluster) {
             WorkerNode& node = gRrShadow.cluster[it->nodeIdx];
             node.freeCpu += it->reqCpu;
             node.freeRamMb += it->reqRamMb;
-            node.activeWlId = 0;
+            for (auto tIt = node.activeTasks.begin(); tIt != node.activeTasks.end(); ++tIt) {
+                if (tIt->wlId == it->wlId) {
+                    node.activeTasks.erase(tIt);
+                    break;
+                }
+            }
+            syncWorkerHeadAliasesLocked(node);
             node.completedCount++;
             gRrShadow.completedCount++;
             it = gRrShadow.activeRuns.erase(it);
@@ -759,11 +799,12 @@ void stepRoundRobinShadowLocked(const std::vector<WorkerNode>& liveCluster) {
         for (size_t offset = 0; offset < nCount; ++offset) {
             size_t candIdx = (gRrShadow.cursor + offset) % nCount;
             WorkerNode& cand = gRrShadow.cluster[candIdx];
-            if (cand.connected && cand.activeWlId == 0 &&
+            if (cand.connected &&
                 cand.freeCpu >= wl.reqCpu && cand.freeRamMb >= wl.reqRamMb) {
                 cand.freeCpu -= wl.reqCpu;
                 cand.freeRamMb -= wl.reqRamMb;
-                cand.activeWlId = wl.id;
+                cand.activeTasks.push_back(ActiveTask{wl.id, 0, wl.reqCpu, wl.reqRamMb});
+                syncWorkerHeadAliasesLocked(cand);
                 gRrShadow.placementHistory.push_back({wl.id, cand.id});
                 recordIpcHopLocked(wl, candIdx, gRrShadow.cluster, gRrShadow.placementHistory,
                                    gRrShadow.rrDepCount, gRrShadow.rrHopSum);
@@ -838,6 +879,16 @@ json buildClusterStateJsonLocked(const HostTelemetry& liveHost, const ClusterSha
         totalRejected += n.rejectedCount;
         sumRttMs += n.cumulativeRttMs;
 
+        json activeTasksJson = json::array();
+        for (const auto& t : n.activeTasks) {
+            activeTasksJson.push_back({
+                {"wlId", t.wlId},
+                {"pid", static_cast<unsigned long long>(t.pid)},
+                {"reqCpu", t.reqCpu},
+                {"reqRamMb", t.reqRamMb}
+            });
+        }
+
         nodesJson.push_back({
             {"id", n.id},
             {"port", n.port},
@@ -849,6 +900,7 @@ json buildClusterStateJsonLocked(const HostTelemetry& liveHost, const ClusterSha
             {"usedRamMb", nUsedRam},
             {"activeWlId", n.activeWlId},
             {"activeChildPid", static_cast<unsigned long long>(n.activeChildPid)},
+            {"activeTasks", activeTasksJson},
             {"completedCount", n.completedCount},
             {"rejectedCount", n.rejectedCount},
             {"avgRttMs", avgRtt},
@@ -1016,116 +1068,40 @@ json buildRingBufferLogsLocked() {
     return arr;
 }
 
-DWORD WINAPI workerDispatcherProc(LPVOID param) {
-    WorkerThreadArg* arg = static_cast<WorkerThreadArg*>(param);
-    auto& pq = *arg->state->pq;
-    auto& cluster = *arg->state->cluster;
-    auto& placementHistory = *arg->state->placementHistory;
-    size_t idx = arg->workerIndex;
-
-    while (true) {
-        Workload wl{};
-        SOCKET sock = INVALID_SOCKET;
-        int workerId = 0;
-        int workerPort = 0;
-        bool needConnect = false;
-        bool claimed = false;
-
-        {
-            LockGuardCS lock(&gStateCs);
-            WorkerNode& node = cluster[idx];
-            workerId = node.id;
-            workerPort = node.port;
-            needConnect = (!node.connected || node.persistentSock == INVALID_SOCKET) && (node.activeWlId == 0);
+void reapFinishedTaskThreadsLocked() {
+    for (auto it = gTaskThreads.begin(); it != gTaskThreads.end();) {
+        if (WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
+            CloseHandle(*it);
+            it = gTaskThreads.erase(it);
+        } else {
+            ++it;
         }
+    }
+}
 
-        if (needConnect && gRunning.load()) {
-            SOCKET connectedSock = INVALID_SOCKET;
-            bool ok = tryConnectLoopback(workerPort, connectedSock);
-            LockGuardCS lock(&gStateCs);
-            WorkerNode& node = cluster[idx];
-            if (ok && gRunning.load() && !node.connected && node.persistentSock == INVALID_SOCKET) {
-                node.persistentSock = connectedSock;
-                node.connected = true;
-            } else if (connectedSock != INVALID_SOCKET) {
-                closesocket(connectedSock);
-            }
-        }
+DWORD WINAPI taskExecutionThreadProc(LPVOID param) {
+    TaskExecArg* rawArg = static_cast<TaskExecArg*>(param);
+    TaskExecArg arg = *rawArg;
+    delete rawArg;
 
-        {
-            LockGuardCS lock(&gStateCs);
-            WorkerNode& node = cluster[idx];
+    auto& cluster = *arg.state->cluster;
+    size_t idx = arg.workerIndex;
+    const Workload& wl = arg.wl;
 
-            if (node.connected && node.activeWlId == 0 && !pq.empty()) {
-                Workload topWl = pq.top();
-                if (exceedsTotalClusterCapacityLocked(topWl, cluster)) {
-                    pq.pop();
-                    node.rejectedCount++;
-                    logAllocationTxLocked(topWl.id, topWl.ipcDependencyId, workerId,
-                                          topWl.reqCpu, topWl.reqRamMb, 0.0,
-                                          "DISPATCHED", "REJECTED", "Exceeds total worker capacity");
-                    std::cout << "\n[REJECTED] WL " << topWl.id << " (CPU=" << topWl.reqCpu
-                              << ", RAM=" << topWl.reqRamMb << " MB) exceeds worker pool limits.\n> ";
-                    std::cout.flush();
-                } else {
-                    std::vector<Workload> skipped;
-                    Workload chosen{};
-                    bool foundRunnable = false;
+    SOCKET sock = INVALID_SOCKET;
+    bool connectedOk = tryConnectLoopback(arg.workerPort, sock);
+    bool sentOk = false;
+    std::string reply;
 
-                    while (!pq.empty()) {
-                        Workload cand = pq.top();
-                        pq.pop();
-                        if (anyIdleNodeCanRunLocked(cand, cluster)) {
-                            chosen = cand;
-                            foundRunnable = true;
-                            break;
-                        }
-                        skipped.push_back(cand);
-                    }
-
-                    for (const auto& item : skipped) {
-                        pq.push(item);
-                    }
-
-                    if (foundRunnable) {
-                        if (isBestCandidateForWorkerLocked(chosen, idx, cluster, placementHistory, true)) {
-                            wl = chosen;
-                            node.freeCpu -= wl.reqCpu;
-                            node.freeRamMb -= wl.reqRamMb;
-                            node.activeWlId = wl.id;
-                            node.activeChildPid = 0;
-                            placementHistory.push_back({wl.id, node.id});
-                            recordIpcHopLocked(wl, idx, cluster, placementHistory,
-                                               gRrShadow.bfdDepCount, gRrShadow.bfdHopSum);
-                            sock = node.persistentSock;
-                            claimed = true;
-
-                            logAllocationTxLocked(wl.id, wl.ipcDependencyId, workerId,
-                                                  wl.reqCpu, wl.reqRamMb, 0.0,
-                                                  "DISPATCHED", "OK", "Sent to worker");
-                        } else {
-                            pq.push(chosen);
-                        }
-                    }
-                }
-            }
-
-            if (!claimed) {
-                if (!gRunning.load()) break;
-                SleepConditionVariableCS(&gWorkCv, &gStateCs, 25);
-                continue;
-            }
-        }
-
+    auto tStart = std::chrono::steady_clock::now();
+    if (connectedOk) {
         std::string payload = "SUBMIT|WL=" + std::to_string(wl.id) +
                               "|CPU=" + std::to_string(wl.reqCpu) +
                               "|RAM=" + std::to_string(wl.reqRamMb) +
                               "|DUR=" + std::to_string(wl.durationSec) +
                               "|NOTIFY_START=1\n";
 
-        auto tStart = std::chrono::steady_clock::now();
-        bool sentOk = sendAll(sock, payload);
-        std::string reply;
+        sentOk = sendAll(sock, payload);
         if (sentOk) {
             while (true) {
                 std::string line = recvLine(sock);
@@ -1137,7 +1113,14 @@ DWORD WINAPI workerDispatcherProc(LPVOID param) {
                     DWORD livePid = parsePidFromReply(line);
                     if (livePid > 0) {
                         LockGuardCS lock(&gStateCs);
-                        cluster[idx].activeChildPid = livePid;
+                        WorkerNode& node = cluster[idx];
+                        for (auto& t : node.activeTasks) {
+                            if (t.wlId == wl.id) {
+                                t.pid = livePid;
+                                break;
+                            }
+                        }
+                        syncWorkerHeadAliasesLocked(node);
                     }
                     continue;
                 }
@@ -1145,45 +1128,177 @@ DWORD WINAPI workerDispatcherProc(LPVOID param) {
                 break;
             }
         }
-        auto tEnd = std::chrono::steady_clock::now();
-        double rttMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+        closesocket(sock);
+    }
+    auto tEnd = std::chrono::steady_clock::now();
+    double rttMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
 
-        {
-            LockGuardCS lock(&gStateCs);
-            WorkerNode& node = cluster[idx];
-            node.freeCpu += wl.reqCpu;
-            node.freeRamMb += wl.reqRamMb;
-            node.activeWlId = 0;
-            node.activeChildPid = 0;
+    {
+        LockGuardCS lock(&gStateCs);
+        WorkerNode& node = cluster[idx];
+        node.freeCpu += wl.reqCpu;
+        node.freeRamMb += wl.reqRamMb;
+        for (auto it = node.activeTasks.begin(); it != node.activeTasks.end(); ++it) {
+            if (it->wlId == wl.id) {
+                node.activeTasks.erase(it);
+                break;
+            }
+        }
+        syncWorkerHeadAliasesLocked(node);
 
-            if (!sentOk || reply.empty() || reply.rfind("OK|", 0) != 0) {
+        if (!connectedOk || !sentOk || reply.empty() || reply.rfind("OK|", 0) != 0) {
+            if (!connectedOk || !sentOk || reply.empty()) {
                 if (node.persistentSock != INVALID_SOCKET) {
                     closesocket(node.persistentSock);
                     node.persistentSock = INVALID_SOCKET;
                 }
                 node.connected = false;
-                logAllocationTxLocked(wl.id, wl.ipcDependencyId, workerId,
-                                      wl.reqCpu, wl.reqRamMb, rttMs,
-                                      "COMPLETED", "ERR", reply.empty() ? "Socket/Worker error" : reply);
-                std::cerr << "\n[CN ERROR] Worker " << workerId << " dropped WL " << wl.id
-                          << ". Capacity released.\n> ";
-                std::cerr.flush();
-                WakeAllConditionVariable(&gWorkCv);
-                continue;
+            }
+            logAllocationTxLocked(wl.id, wl.ipcDependencyId, arg.workerId,
+                                  wl.reqCpu, wl.reqRamMb, rttMs,
+                                  "COMPLETED", "ERR",
+                                  !connectedOk ? "Worker connection failed"
+                                               : (reply.empty() ? "Socket/Worker error" : reply));
+            std::cerr << "\n[CN ERROR] Worker " << arg.workerId << " dropped WL " << wl.id
+                      << ". Capacity released.\n> ";
+            std::cerr.flush();
+            WakeAllConditionVariable(&gWorkCv);
+            return 0;
+        }
+
+        node.completedCount++;
+        node.cumulativeRttMs += rttMs;
+
+        logAllocationTxLocked(wl.id, wl.ipcDependencyId, arg.workerId,
+                              wl.reqCpu, wl.reqRamMb, rttMs,
+                              "COMPLETED", "OK", reply);
+
+        std::cout << "\n[DONE] WL " << wl.id << " -> Worker " << arg.workerId
+                  << " (:" << arg.workerPort << ") | RTT=" << std::fixed
+                  << std::setprecision(2) << rttMs << " ms | " << reply << "\n> ";
+        std::cout.flush();
+        WakeAllConditionVariable(&gWorkCv);
+    }
+
+    return 0;
+}
+
+DWORD WINAPI schedulerThreadProc(LPVOID param) {
+    ClusterSharedState* shared = static_cast<ClusterSharedState*>(param);
+    auto& pq = *shared->pq;
+    auto& cluster = *shared->cluster;
+    auto& placementHistory = *shared->placementHistory;
+
+    while (gRunning.load()) {
+        std::vector<std::pair<size_t, int>> toReconnect;
+        {
+            LockGuardCS lock(&gStateCs);
+            for (size_t i = 0; i < cluster.size(); ++i) {
+                if (!cluster[i].connected || cluster[i].persistentSock == INVALID_SOCKET) {
+                    toReconnect.push_back({i, cluster[i].port});
+                }
+            }
+        }
+
+        for (const auto& item : toReconnect) {
+            if (!gRunning.load()) break;
+            SOCKET probeSock = INVALID_SOCKET;
+            if (tryConnectLoopback(item.second, probeSock)) {
+                LockGuardCS lock(&gStateCs);
+                WorkerNode& node = cluster[item.first];
+                if (gRunning.load() && (!node.connected || node.persistentSock == INVALID_SOCKET)) {
+                    node.persistentSock = probeSock;
+                    node.connected = true;
+                } else {
+                    closesocket(probeSock);
+                }
+            }
+        }
+
+        {
+            LockGuardCS lock(&gStateCs);
+            reapFinishedTaskThreadsLocked();
+
+            while (gRunning.load() && !pq.empty()) {
+                Workload topWl = pq.top();
+                if (exceedsTotalClusterCapacityLocked(topWl, cluster)) {
+                    pq.pop();
+                    if (!cluster.empty()) cluster[0].rejectedCount++;
+                    logAllocationTxLocked(topWl.id, topWl.ipcDependencyId, 0,
+                                          topWl.reqCpu, topWl.reqRamMb, 0.0,
+                                          "DISPATCHED", "REJECTED", "Exceeds total worker capacity");
+                    std::cout << "\n[REJECTED] WL " << topWl.id << " (CPU=" << topWl.reqCpu
+                              << ", RAM=" << topWl.reqRamMb << " MB) exceeds worker pool limits.\n> ";
+                    std::cout.flush();
+                    continue;
+                }
+
+                std::vector<Workload> skipped;
+                Workload chosen{};
+                bool foundRunnable = false;
+
+                while (!pq.empty()) {
+                    Workload cand = pq.top();
+                    pq.pop();
+                    if (anyNodeCanFitLocked(cand, cluster)) {
+                        chosen = cand;
+                        foundRunnable = true;
+                        break;
+                    }
+                    skipped.push_back(cand);
+                }
+
+                for (const auto& item : skipped) {
+                    pq.push(item);
+                }
+
+                if (!foundRunnable) {
+                    break;
+                }
+
+                int bestIdx = selectBestNodeIndexLocked(chosen, cluster, placementHistory, true);
+                if (bestIdx < 0 || static_cast<size_t>(bestIdx) >= cluster.size()) {
+                    pq.push(chosen);
+                    break;
+                }
+
+                size_t idx = static_cast<size_t>(bestIdx);
+                WorkerNode& node = cluster[idx];
+                node.freeCpu -= chosen.reqCpu;
+                node.freeRamMb -= chosen.reqRamMb;
+                node.activeTasks.push_back(ActiveTask{chosen.id, 0, chosen.reqCpu, chosen.reqRamMb});
+                syncWorkerHeadAliasesLocked(node);
+
+                placementHistory.push_back({chosen.id, node.id});
+                recordIpcHopLocked(chosen, idx, cluster, placementHistory,
+                                   gRrShadow.bfdDepCount, gRrShadow.bfdHopSum);
+
+                logAllocationTxLocked(chosen.id, chosen.ipcDependencyId, node.id,
+                                      chosen.reqCpu, chosen.reqRamMb, 0.0,
+                                      "DISPATCHED", "OK", "Sent to worker");
+
+                auto* taskArg = new TaskExecArg{shared, idx, chosen, node.id, node.port};
+                HANDLE hTask = CreateThread(nullptr, 0, taskExecutionThreadProc, taskArg, 0, nullptr);
+                if (hTask) {
+                    gTaskThreads.push_back(hTask);
+                } else {
+                    delete taskArg;
+                    node.freeCpu += chosen.reqCpu;
+                    node.freeRamMb += chosen.reqRamMb;
+                    for (auto it = node.activeTasks.begin(); it != node.activeTasks.end(); ++it) {
+                        if (it->wlId == chosen.id) {
+                            node.activeTasks.erase(it);
+                            break;
+                        }
+                    }
+                    syncWorkerHeadAliasesLocked(node);
+                    pq.push(chosen);
+                    break;
+                }
             }
 
-            node.completedCount++;
-            node.cumulativeRttMs += rttMs;
-
-            logAllocationTxLocked(wl.id, wl.ipcDependencyId, workerId,
-                                  wl.reqCpu, wl.reqRamMb, rttMs,
-                                  "COMPLETED", "OK", reply);
-
-            std::cout << "\n[DONE] WL " << wl.id << " -> Worker " << workerId
-                      << " (:" << workerPort << ") | RTT=" << std::fixed
-                      << std::setprecision(2) << rttMs << " ms | " << reply << "\n> ";
-            std::cout.flush();
-            WakeAllConditionVariable(&gWorkCv);
+            if (!gRunning.load()) break;
+            SleepConditionVariableCS(&gWorkCv, &gStateCs, 100);
         }
     }
 
@@ -1396,14 +1511,7 @@ int main() {
     std::priority_queue<Workload> pq;
 
     ClusterSharedState sharedState{&pq, &cluster, &placementHistory};
-    std::vector<HANDLE> workerThreads;
-    std::vector<WorkerThreadArg> threadArgs(cluster.size());
-
-    for (size_t i = 0; i < cluster.size(); ++i) {
-        threadArgs[i] = WorkerThreadArg{&sharedState, i};
-        HANDLE h = CreateThread(nullptr, 0, workerDispatcherProc, &threadArgs[i], 0, nullptr);
-        if (h) workerThreads.push_back(h);
-    }
+    HANDLE schedulerThread = CreateThread(nullptr, 0, schedulerThreadProc, &sharedState, 0, nullptr);
 
     httplib::Server httpServer;
     HttpThreadArg httpArg{&sharedState, &httpServer};
@@ -1480,11 +1588,19 @@ int main() {
         CloseHandle(httpThread);
     }
 
-    if (!workerThreads.empty()) {
-        WaitForMultipleObjects(static_cast<DWORD>(workerThreads.size()), workerThreads.data(), TRUE, INFINITE);
-        for (HANDLE h : workerThreads) {
-            CloseHandle(h);
-        }
+    if (schedulerThread) {
+        WaitForSingleObject(schedulerThread, INFINITE);
+        CloseHandle(schedulerThread);
+    }
+
+    std::vector<HANDLE> remainingTasks;
+    {
+        LockGuardCS lock(&gStateCs);
+        remainingTasks.swap(gTaskThreads);
+    }
+    for (HANDLE h : remainingTasks) {
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
     }
 
     for (auto& node : cluster) {

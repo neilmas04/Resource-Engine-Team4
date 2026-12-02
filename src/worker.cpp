@@ -41,6 +41,8 @@ struct WorkloadExecResult {
     double execMs = 0.0;
 };
 
+CRITICAL_SECTION gIoCs;
+
 bool parseField(const std::string& msg, const std::string& key, std::string& outVal) {
     std::string token = key + "=";
     size_t pos = msg.find(token);
@@ -203,9 +205,91 @@ std::unique_ptr<INodeDriver> createNodeDriver(WorkerMode mode, const std::string
     return std::make_unique<NativeProcessDriver>(runnerPath);
 }
 
+struct ClientSessionArg {
+    SOCKET clientSocket = INVALID_SOCKET;
+    int workerId = 1;
+    INodeDriver* driver = nullptr;
+};
+
+DWORD WINAPI clientSessionProc(LPVOID param) {
+    std::unique_ptr<ClientSessionArg> arg(static_cast<ClientSessionArg*>(param));
+    SOCKET clientSocket = arg->clientSocket;
+    int workerId = arg->workerId;
+    INodeDriver* driver = arg->driver;
+
+    std::string line;
+    while (!(line = recvLine(clientSocket)).empty()) {
+        if (line == "PING") {
+            sendAll(clientSocket, "PONG|WORKER=" + std::to_string(workerId) + "\n");
+            continue;
+        }
+        if (line == "QUIT") {
+            sendAll(clientSocket, "BYE|WORKER=" + std::to_string(workerId) + "\n");
+            break;
+        }
+
+        std::string wlStr = "0", cpuStr = "1", ramStr = "64", durStr = "5", notifyStr = "0";
+        parseField(line, "WL", wlStr);
+        parseField(line, "CPU", cpuStr);
+        parseField(line, "RAM", ramStr);
+        parseField(line, "DUR", durStr);
+        parseField(line, "NOTIFY_START", notifyStr);
+
+        WorkloadSpec spec;
+        spec.workerId = workerId;
+        spec.wlId = std::atoi(wlStr.c_str());
+        spec.cpuUnits = std::max(1, std::atoi(cpuStr.c_str()));
+        spec.ramMb = std::max(1, std::atoi(ramStr.c_str()));
+        spec.durationSec = std::max(1, std::atoi(durStr.c_str()));
+        spec.notifySock = clientSocket;
+        spec.notifyStart = (notifyStr == "1");
+
+        WorkloadExecResult res = driver->execute(spec);
+
+        std::ostringstream replyOss;
+        if (res.launched && res.exitCode == 0) {
+            replyOss << "OK|WORKER=" << workerId
+                     << "|WL=" << spec.wlId
+                     << "|PID=" << res.pid
+                     << "|EXEC_MS=" << std::fixed << std::setprecision(2) << res.execMs
+                     << "|EXIT=" << res.exitCode << "\n";
+            EnterCriticalSection(&gIoCs);
+            std::cout << "[WORKER " << workerId << "] WL=" << spec.wlId
+                      << " PID=" << res.pid << " CPU=" << spec.cpuUnits
+                      << " RAM_MB=" << spec.ramMb << " DUR=" << spec.durationSec
+                      << "s EXEC=" << std::fixed << std::setprecision(2) << res.execMs << " ms\n";
+            LeaveCriticalSection(&gIoCs);
+        } else if (res.launched) {
+            replyOss << "ERR|WORKER=" << workerId
+                     << "|WL=" << spec.wlId
+                     << "|PID=" << res.pid
+                     << "|EXEC_MS=" << std::fixed << std::setprecision(2) << res.execMs
+                     << "|EXIT=" << res.exitCode << "\n";
+            EnterCriticalSection(&gIoCs);
+            std::cerr << "[WORKER " << workerId << "] WL=" << spec.wlId
+                      << " child PID=" << res.pid << " exited with code " << res.exitCode << "\n";
+            LeaveCriticalSection(&gIoCs);
+        } else {
+            replyOss << "ERR|WORKER=" << workerId
+                     << "|WL=" << spec.wlId
+                     << "|WINERR=" << res.exitCode << "\n";
+            EnterCriticalSection(&gIoCs);
+            std::cerr << "[WORKER " << workerId << "] Failed to spawn WL=" << spec.wlId
+                      << " (WinErr=" << res.exitCode << ")\n";
+            LeaveCriticalSection(&gIoCs);
+        }
+        sendAll(clientSocket, replyOss.str());
+    }
+
+    closesocket(clientSocket);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
+    InitializeCriticalSection(&gIoCs);
+
     int port = 9001;
     int workerId = -1;
     WorkerMode mode = WorkerMode::Native;
@@ -239,6 +323,7 @@ int main(int argc, char* argv[]) {
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
         std::cerr << "[WORKER " << workerId << "] WSAStartup failed.\n";
+        DeleteCriticalSection(&gIoCs);
         return 1;
     }
 
@@ -246,6 +331,7 @@ int main(int argc, char* argv[]) {
     if (serverSocket == INVALID_SOCKET) {
         std::cerr << "[WORKER " << workerId << "] Socket creation failed.\n";
         WSACleanup();
+        DeleteCriticalSection(&gIoCs);
         return 1;
     }
 
@@ -261,20 +347,22 @@ int main(int argc, char* argv[]) {
         std::cerr << "[WORKER " << workerId << "] Bind failed on port " << port << ".\n";
         closesocket(serverSocket);
         WSACleanup();
+        DeleteCriticalSection(&gIoCs);
         return 1;
     }
 
-    if (listen(serverSocket, 16) == SOCKET_ERROR) {
+    if (listen(serverSocket, 64) == SOCKET_ERROR) {
         std::cerr << "[WORKER " << workerId << "] Listen failed.\n";
         closesocket(serverSocket);
         WSACleanup();
+        DeleteCriticalSection(&gIoCs);
         return 1;
     }
 
     std::string runnerPath = getWorkloadRunnerPath();
     std::unique_ptr<INodeDriver> driver = createNodeDriver(mode, runnerPath);
 
-    std::cout << "[WORKER " << workerId << "] Real OS daemon (INodeDriver="
+    std::cout << "[WORKER " << workerId << "] Multi-slot OS daemon (INodeDriver="
               << driver->name() << ") listening on 127.0.0.1:" << port << "\n";
     if (mode == WorkerMode::Native) {
         std::cout << "[WORKER " << workerId << "] Runner binary: " << runnerPath << "\n";
@@ -286,68 +374,18 @@ int main(int argc, char* argv[]) {
         SOCKET clientSocket = accept(serverSocket, reinterpret_cast<sockaddr*>(&clientAddr), &clientAddrSize);
         if (clientSocket == INVALID_SOCKET) continue;
 
-        std::string line;
-        while (!(line = recvLine(clientSocket)).empty()) {
-            if (line == "PING") {
-                sendAll(clientSocket, "PONG|WORKER=" + std::to_string(workerId) + "\n");
-                continue;
-            }
-            if (line == "QUIT") {
-                sendAll(clientSocket, "BYE|WORKER=" + std::to_string(workerId) + "\n");
-                break;
-            }
-
-            std::string wlStr = "0", cpuStr = "1", ramStr = "64", durStr = "5", notifyStr = "0";
-            parseField(line, "WL", wlStr);
-            parseField(line, "CPU", cpuStr);
-            parseField(line, "RAM", ramStr);
-            parseField(line, "DUR", durStr);
-            parseField(line, "NOTIFY_START", notifyStr);
-
-            WorkloadSpec spec;
-            spec.workerId = workerId;
-            spec.wlId = std::atoi(wlStr.c_str());
-            spec.cpuUnits = std::max(1, std::atoi(cpuStr.c_str()));
-            spec.ramMb = std::max(1, std::atoi(ramStr.c_str()));
-            spec.durationSec = std::max(1, std::atoi(durStr.c_str()));
-            spec.notifySock = clientSocket;
-            spec.notifyStart = (notifyStr == "1");
-
-            WorkloadExecResult res = driver->execute(spec);
-
-            std::ostringstream replyOss;
-            if (res.launched && res.exitCode == 0) {
-                replyOss << "OK|WORKER=" << workerId
-                         << "|WL=" << spec.wlId
-                         << "|PID=" << res.pid
-                         << "|EXEC_MS=" << std::fixed << std::setprecision(2) << res.execMs
-                         << "|EXIT=" << res.exitCode << "\n";
-                std::cout << "[WORKER " << workerId << "] WL=" << spec.wlId
-                          << " PID=" << res.pid << " CPU=" << spec.cpuUnits
-                          << " RAM_MB=" << spec.ramMb << " DUR=" << spec.durationSec
-                          << "s EXEC=" << std::fixed << std::setprecision(2) << res.execMs << " ms\n";
-            } else if (res.launched) {
-                replyOss << "ERR|WORKER=" << workerId
-                         << "|WL=" << spec.wlId
-                         << "|PID=" << res.pid
-                         << "|EXEC_MS=" << std::fixed << std::setprecision(2) << res.execMs
-                         << "|EXIT=" << res.exitCode << "\n";
-                std::cerr << "[WORKER " << workerId << "] WL=" << spec.wlId
-                          << " child PID=" << res.pid << " exited with code " << res.exitCode << "\n";
-            } else {
-                replyOss << "ERR|WORKER=" << workerId
-                         << "|WL=" << spec.wlId
-                         << "|WINERR=" << res.exitCode << "\n";
-                std::cerr << "[WORKER " << workerId << "] Failed to spawn WL=" << spec.wlId
-                          << " (WinErr=" << res.exitCode << ")\n";
-            }
-            sendAll(clientSocket, replyOss.str());
+        auto* sessionArg = new ClientSessionArg{clientSocket, workerId, driver.get()};
+        HANDLE hThread = CreateThread(nullptr, 0, clientSessionProc, sessionArg, 0, nullptr);
+        if (hThread) {
+            CloseHandle(hThread);
+        } else {
+            delete sessionArg;
+            closesocket(clientSocket);
         }
-
-        closesocket(clientSocket);
     }
 
     closesocket(serverSocket);
     WSACleanup();
+    DeleteCriticalSection(&gIoCs);
     return 0;
 }
