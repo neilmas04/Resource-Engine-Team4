@@ -1,0 +1,5 @@
+# Multi-VM Worker Endpoints (one host:port per line)
+# Copy this file to nodes.conf and replace IPs with your VM Host-Only IPs.
+192.168.56.101:9001
+192.168.56.102:9001
+192.168.56.103:9001

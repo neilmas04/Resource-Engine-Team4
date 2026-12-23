@@ -41,7 +41,40 @@ struct WorkloadExecResult {
     double execMs = 0.0;
 };
 
+struct LocalCaps {
+    int logicalCpus = 1;
+    unsigned long long totalRamMb = 512;
+    unsigned long long availRamMb = 256;
+    int usableRamMb = 256;
+};
+
 CRITICAL_SECTION gIoCs;
+
+LocalCaps queryLocalNodeCaps() {
+    LocalCaps caps{};
+
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    caps.logicalCpus = (sysInfo.dwNumberOfProcessors > 0)
+        ? static_cast<int>(sysInfo.dwNumberOfProcessors)
+        : 1;
+
+    MEMORYSTATUSEX memStatus{};
+    memStatus.dwLength = sizeof(memStatus);
+    if (GlobalMemoryStatusEx(&memStatus)) {
+        caps.totalRamMb = static_cast<unsigned long long>(memStatus.ullTotalPhys / (1024ULL * 1024ULL));
+        caps.availRamMb = static_cast<unsigned long long>(memStatus.ullAvailPhys / (1024ULL * 1024ULL));
+    }
+
+    // Reserve OS headroom so workloads do not starve the VM operating system.
+    unsigned long long usable = (caps.availRamMb > 512ULL)
+        ? (caps.availRamMb - 256ULL)
+        : (caps.availRamMb * 3ULL / 4ULL);
+    if (usable > 16384ULL) usable = 16384ULL;
+    if (usable < 128ULL) usable = 128ULL;
+    caps.usableRamMb = static_cast<int>(usable);
+    return caps;
+}
 
 bool parseField(const std::string& msg, const std::string& key, std::string& outVal) {
     std::string token = key + "=";
@@ -217,15 +250,35 @@ DWORD WINAPI clientSessionProc(LPVOID param) {
     int workerId = arg->workerId;
     INodeDriver* driver = arg->driver;
 
+    int keepAlive = 1;
+    setsockopt(clientSocket, SOL_SOCKET, SO_KEEPALIVE,
+               reinterpret_cast<const char*>(&keepAlive), sizeof(keepAlive));
+
     std::string line;
     while (!(line = recvLine(clientSocket)).empty()) {
         if (line == "PING") {
             sendAll(clientSocket, "PONG|WORKER=" + std::to_string(workerId) + "\n");
             continue;
         }
+        if (line == "CAPS") {
+            LocalCaps caps = queryLocalNodeCaps();
+            std::ostringstream capsOss;
+            capsOss << "CAPS|WORKER=" << workerId
+                    << "|CPU=" << caps.logicalCpus
+                    << "|RAM=" << caps.usableRamMb
+                    << "|TOTAL_RAM=" << caps.totalRamMb
+                    << "|AVAIL_RAM=" << caps.availRamMb
+                    << "|DRIVER=" << driver->name() << "\n";
+            sendAll(clientSocket, capsOss.str());
+            continue;
+        }
         if (line == "QUIT") {
             sendAll(clientSocket, "BYE|WORKER=" + std::to_string(workerId) + "\n");
             break;
+        }
+        if (line.rfind("SUBMIT|", 0) != 0) {
+            sendAll(clientSocket, "ERR|WORKER=" + std::to_string(workerId) + "|MSG=Unknown command\n");
+            continue;
         }
 
         std::string wlStr = "0", cpuStr = "1", ramStr = "64", durStr = "5", notifyStr = "0";
@@ -292,6 +345,7 @@ int main(int argc, char* argv[]) {
 
     int port = 9001;
     int workerId = -1;
+    std::string bindAddr = "0.0.0.0";
     WorkerMode mode = WorkerMode::Native;
     int posIndex = 0;
 
@@ -305,6 +359,14 @@ int main(int argc, char* argv[]) {
             mode = WorkerMode::Docker;
         } else if (arg == "--mode=native") {
             mode = WorkerMode::Native;
+        } else if (arg == "--bind" && i + 1 < argc) {
+            bindAddr = argv[++i];
+        } else if (arg.rfind("--bind=", 0) == 0) {
+            bindAddr = arg.substr(7);
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: worker.exe [port] [worker_id] [--bind <ip|0.0.0.0>] [--mode native|docker]\n";
+            DeleteCriticalSection(&gIoCs);
+            return 0;
         } else {
             if (posIndex == 0) {
                 port = std::atoi(arg.c_str());
@@ -315,6 +377,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (port <= 0 || port > 65535) port = 9001;
     if (workerId < 0) {
         workerId = port - 9000;
         if (workerId <= 0) workerId = 1;
@@ -340,11 +403,23 @@ int main(int argc, char* argv[]) {
 
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
-    serverAddr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (bindAddr == "0.0.0.0" || bindAddr == "*") {
+        serverAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else {
+        unsigned long parsedAddr = inet_addr(bindAddr.c_str());
+        if (parsedAddr == INADDR_NONE) {
+            std::cerr << "[WORKER " << workerId << "] Invalid --bind IP '" << bindAddr << "'.\n";
+            closesocket(serverSocket);
+            WSACleanup();
+            DeleteCriticalSection(&gIoCs);
+            return 1;
+        }
+        serverAddr.sin_addr.s_addr = parsedAddr;
+    }
     serverAddr.sin_port = htons(static_cast<u_short>(port));
 
     if (bind(serverSocket, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
-        std::cerr << "[WORKER " << workerId << "] Bind failed on port " << port << ".\n";
+        std::cerr << "[WORKER " << workerId << "] Bind failed on " << bindAddr << ":" << port << ".\n";
         closesocket(serverSocket);
         WSACleanup();
         DeleteCriticalSection(&gIoCs);
@@ -361,9 +436,13 @@ int main(int argc, char* argv[]) {
 
     std::string runnerPath = getWorkloadRunnerPath();
     std::unique_ptr<INodeDriver> driver = createNodeDriver(mode, runnerPath);
+    LocalCaps localCaps = queryLocalNodeCaps();
 
     std::cout << "[WORKER " << workerId << "] Multi-slot OS daemon (INodeDriver="
-              << driver->name() << ") listening on 127.0.0.1:" << port << "\n";
+              << driver->name() << ") listening on " << bindAddr << ":" << port << "\n";
+    std::cout << "[WORKER " << workerId << "] Local VM Caps: " << localCaps.logicalCpus
+              << " CPU, " << localCaps.usableRamMb << " MB usable / "
+              << localCaps.availRamMb << " MB free / " << localCaps.totalRamMb << " MB total\n";
     if (mode == WorkerMode::Native) {
         std::cout << "[WORKER " << workerId << "] Runner binary: " << runnerPath << "\n";
     }

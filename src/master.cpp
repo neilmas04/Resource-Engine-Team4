@@ -16,11 +16,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <queue>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -64,6 +66,11 @@ struct ActiveTask {
     int reqRamMb = 0;
 };
 
+enum class SchedulerMode {
+    BFD,
+    RoundRobin
+};
+
 struct WorkerNode {
     int id;
     int port;
@@ -79,7 +86,22 @@ struct WorkerNode {
     double cumulativeRttMs = 0.0;
     SOCKET persistentSock = INVALID_SOCKET;
     bool connected = false;
+    std::string host = "127.0.0.1";
+    bool capsSynced = false;
+    std::string driverName = "NATIVE";
 };
+
+WorkerNode makeWorkerNode(int id, const std::string& host, int port, int totalCpu, int totalRamMb) {
+    WorkerNode n{};
+    n.id = id;
+    n.port = port;
+    n.totalCpu = totalCpu;
+    n.totalRamMb = totalRamMb;
+    n.freeCpu = totalCpu;
+    n.freeRamMb = totalRamMb;
+    n.host = host;
+    return n;
+}
 
 struct AuditLogEntry {
     long long logId = 0;
@@ -97,6 +119,7 @@ struct AuditLogEntry {
 
 struct ClusterSharedState {
     std::priority_queue<Workload>* pq;
+    std::deque<Workload>* liveRrQueue;
     std::vector<WorkerNode>* cluster;
     std::vector<std::pair<int, int>>* placementHistory;
 };
@@ -106,12 +129,15 @@ struct TaskExecArg {
     size_t workerIndex;
     Workload wl;
     int workerId;
+    std::string workerHost;
     int workerPort;
 };
 
 struct HttpThreadArg {
     ClusterSharedState* state;
     httplib::Server* server;
+    std::string bindHost;
+    int port;
 };
 
 struct LockGuardCS {
@@ -189,6 +215,9 @@ std::atomic<long long> gNextMemLogId{1};
 std::deque<AuditLogEntry> gLogRingBuffer;
 RoundRobinShadowState gRrShadow;
 std::vector<HANDLE> gTaskThreads;
+bool gMultiVmMode = false;
+SchedulerMode gSchedulerMode = SchedulerMode::BFD;
+size_t gLiveRrCursor = 0;
 
 HMODULE gMySqlDll = nullptr;
 MYSQL* gMySqlConn = nullptr;
@@ -277,10 +306,90 @@ std::vector<WorkerNode> buildClusterFromRealLaptop(const HostTelemetry& host) {
     int w3Cpu = std::max(2, totalLogical - (w1Cpu + w2Cpu));
 
     return {
-        {1, 9001, w1Cpu, w1Ram, w1Cpu, w1Ram},
-        {2, 9002, w2Cpu, w2Ram, w2Cpu, w2Ram},
-        {3, 9003, w3Cpu, w3Ram, w3Cpu, w3Ram}
+        makeWorkerNode(1, "127.0.0.1", 9001, w1Cpu, w1Ram),
+        makeWorkerNode(2, "127.0.0.1", 9002, w2Cpu, w2Ram),
+        makeWorkerNode(3, "127.0.0.1", 9003, w3Cpu, w3Ram)
     };
+}
+
+std::string trimWhitespace(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return "";
+    size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+bool parseEndpointSpec(const std::string& raw, std::string& outHost, int& outPort) {
+    std::string spec = trimWhitespace(raw);
+    if (spec.empty()) return false;
+    size_t colon = spec.rfind(':');
+    if (colon == std::string::npos) {
+        outHost = spec;
+        outPort = 9001;
+        return !outHost.empty();
+    }
+    outHost = trimWhitespace(spec.substr(0, colon));
+    std::string portStr = trimWhitespace(spec.substr(colon + 1));
+    int p = std::atoi(portStr.c_str());
+    if (outHost.empty() || p <= 0 || p > 65535) return false;
+    outPort = p;
+    return true;
+}
+
+std::vector<WorkerNode> buildClusterFromEndpoints(const std::vector<std::pair<std::string, int>>& endpoints) {
+    std::vector<WorkerNode> nodes;
+    nodes.reserve(endpoints.size());
+    int id = 1;
+    for (const auto& ep : endpoints) {
+        // Placeholder until remote worker replies to CAPS handshake.
+        nodes.push_back(makeWorkerNode(id++, ep.first, ep.second, 1, 256));
+    }
+    return nodes;
+}
+
+std::vector<std::pair<std::string, int>> parseNodesCsv(const std::string& csv) {
+    std::vector<std::pair<std::string, int>> out;
+    std::istringstream iss(csv);
+    std::string item;
+    while (std::getline(iss, item, ',')) {
+        std::string host;
+        int port = 9001;
+        if (parseEndpointSpec(item, host, port)) {
+            out.push_back({host, port});
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, int>> loadNodesFromFile(const std::string& path) {
+    std::vector<std::pair<std::string, int>> out;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return out;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line = line.substr(0, hash);
+        std::string host;
+        int port = 9001;
+        if (parseEndpointSpec(line, host, port)) {
+            out.push_back({host, port});
+        }
+    }
+    return out;
+}
+
+int getHopDistance(size_t parentIdx, size_t candIdx) {
+    if (parentIdx == candIdx) return 0;
+    if (parentIdx < 3 && candIdx < 3) {
+        return ADJACENCY_MATRIX[parentIdx][candIdx];
+    }
+    // General fallback topology for clusters larger than 3 nodes: linear chain capped at 2 hops.
+    size_t diff = (parentIdx > candIdx) ? (parentIdx - candIdx) : (candIdx - parentIdx);
+    return (diff == 1) ? 1 : 2;
+}
+
+const char* schedulerModeStr(SchedulerMode mode) {
+    return (mode == SchedulerMode::RoundRobin) ? "rr" : "bfd";
 }
 
 bool ensureAllocationLogsTable() {
@@ -518,8 +627,8 @@ int selectBestNodeIndexLocked(const Workload& wl,
         if (!cluster[i].connected) continue;
 
         if (requiredNodeId != -1 && cluster[i].id != requiredNodeId) {
-            if (parentClusterIdx >= 0 && parentClusterIdx < 3 && i < 3) {
-                if (ADJACENCY_MATRIX[parentClusterIdx][i] > 1) {
+            if (parentClusterIdx >= 0) {
+                if (getHopDistance(static_cast<size_t>(parentClusterIdx), i) > 1) {
                     continue;
                 }
             }
@@ -558,12 +667,16 @@ bool anyNodeCanFitLocked(const Workload& wl, const std::vector<WorkerNode>& clus
 }
 
 bool exceedsTotalClusterCapacityLocked(const Workload& wl, const std::vector<WorkerNode>& cluster) {
+    bool anyConnected = false;
     for (const auto& n : cluster) {
-        if (n.connected && n.totalCpu >= wl.reqCpu && n.totalRamMb >= wl.reqRamMb) {
+        if (!n.connected) continue;
+        anyConnected = true;
+        if (n.totalCpu >= wl.reqCpu && n.totalRamMb >= wl.reqRamMb) {
             return false;
         }
     }
-    return true;
+    // Wait for workers to reconnect instead of falsely rejecting while 0 nodes are online.
+    return anyConnected;
 }
 
 bool sendAll(SOCKET sock, const std::string& data) {
@@ -588,43 +701,174 @@ std::string recvLine(SOCKET sock) {
     return line;
 }
 
+bool parseField(const std::string& msg, const std::string& key, std::string& outVal) {
+    std::string token = key + "=";
+    size_t pos = msg.find(token);
+    while (pos != std::string::npos) {
+        if (pos == 0 || msg[pos - 1] == '|') {
+            pos += token.size();
+            size_t end = msg.find('|', pos);
+            if (end == std::string::npos) end = msg.find('\n', pos);
+            outVal = (end == std::string::npos) ? msg.substr(pos) : msg.substr(pos, end - pos);
+            return true;
+        }
+        pos = msg.find(token, pos + 1);
+    }
+    return false;
+}
+
 DWORD parsePidFromReply(const std::string& reply) {
-    std::string key = "|PID=";
-    size_t pos = reply.find(key);
-    if (pos == std::string::npos) return 0;
-    pos += key.size();
-    size_t end = reply.find('|', pos);
-    std::string val = (end == std::string::npos) ? reply.substr(pos) : reply.substr(pos, end - pos);
+    std::string val;
+    if (!parseField(reply, "PID", val)) return 0;
     return static_cast<DWORD>(std::strtoul(val.c_str(), nullptr, 10));
 }
 
-bool tryConnectLoopback(int port, SOCKET& outSock) {
+bool setSocketRecvTimeout(SOCKET sock, DWORD timeoutMs) {
+    return setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                      reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs)) == 0;
+}
+
+bool tryConnectHost(const std::string& host, int port, SOCKET& outSock, int timeoutMs = 1500) {
     outSock = INVALID_SOCKET;
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) return false;
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     addr.sin_port = htons(static_cast<u_short>(port));
 
-    if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        closesocket(sock);
-        return false;
+    unsigned long ip = inet_addr(host.c_str());
+    if (ip == INADDR_NONE) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        std::string portStr = std::to_string(port);
+        if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
+            closesocket(sock);
+            return false;
+        }
+        addr = *reinterpret_cast<sockaddr_in*>(res->ai_addr);
+        freeaddrinfo(res);
+    } else {
+        addr.sin_addr.s_addr = ip;
     }
+
+    // Use non-blocking connect with select() timeout so offline remote VMs fail fast.
+    u_long nonBlocking = 1;
+    ioctlsocket(sock, FIONBIO, &nonBlocking);
+
+    int rc = connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            closesocket(sock);
+            return false;
+        }
+
+        fd_set writeSet{};
+        fd_set errSet{};
+        FD_ZERO(&writeSet);
+        FD_ZERO(&errSet);
+        FD_SET(sock, &writeSet);
+        FD_SET(sock, &errSet);
+
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+
+        int sel = select(0, nullptr, &writeSet, &errSet, &tv);
+        if (sel <= 0 || FD_ISSET(sock, &errSet) || !FD_ISSET(sock, &writeSet)) {
+            closesocket(sock);
+            return false;
+        }
+
+        int soErr = 0;
+        int soLen = sizeof(soErr);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == SOCKET_ERROR || soErr != 0) {
+            closesocket(sock);
+            return false;
+        }
+    }
+
+    u_long blocking = 0;
+    ioctlsocket(sock, FIONBIO, &blocking);
+    int keepAlive = 1;
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepAlive), sizeof(keepAlive));
 
     outSock = sock;
     return true;
+}
+
+bool isSocketAlive(SOCKET sock) {
+    if (sock == INVALID_SOCKET) return false;
+    fd_set readSet{};
+    FD_ZERO(&readSet);
+    FD_SET(sock, &readSet);
+    timeval tv{0, 0};
+    int sel = select(0, &readSet, nullptr, nullptr, &tv);
+    if (sel > 0) {
+        char buf = 0;
+        int n = recv(sock, &buf, 1, MSG_PEEK);
+        if (n <= 0) return false;
+    } else if (sel == SOCKET_ERROR) {
+        return false;
+    }
+    return true;
+}
+
+bool queryWorkerCaps(SOCKET sock, int& outCpu, int& outRamMb, std::string& outDriver) {
+    setSocketRecvTimeout(sock, 2000);
+    if (!sendAll(sock, "CAPS\n")) return false;
+    std::string reply = recvLine(sock);
+    if (reply.rfind("CAPS|", 0) != 0) return false;
+
+    std::string cpuStr, ramStr, driverStr;
+    if (!parseField(reply, "CPU", cpuStr) || !parseField(reply, "RAM", ramStr)) {
+        return false;
+    }
+    int c = std::atoi(cpuStr.c_str());
+    int r = std::atoi(ramStr.c_str());
+    if (c < 1 || r < 64) return false;
+
+    outCpu = c;
+    outRamMb = r;
+    if (parseField(reply, "DRIVER", driverStr) && !driverStr.empty()) {
+        outDriver = driverStr;
+    }
+    return true;
+}
+
+void applyWorkerCapsLocked(WorkerNode& node, int cpu, int ramMb, const std::string& driverName) {
+    if (!driverName.empty()) {
+        node.driverName = driverName;
+    }
+    if (gMultiVmMode && node.activeTasks.empty()) {
+        node.totalCpu = cpu;
+        node.totalRamMb = ramMb;
+        node.freeCpu = cpu;
+        node.freeRamMb = ramMb;
+        node.capsSynced = true;
+    } else if (!gMultiVmMode) {
+        node.capsSynced = true;
+    }
 }
 
 bool connectWorker(WorkerNode& node) {
     if (node.connected && node.persistentSock != INVALID_SOCKET) return true;
 
     SOCKET sock = INVALID_SOCKET;
-    if (!tryConnectLoopback(node.port, sock)) {
+    if (!tryConnectHost(node.host, node.port, sock, 1500)) {
         node.connected = false;
         node.persistentSock = INVALID_SOCKET;
         return false;
+    }
+
+    int cpu = 0, ramMb = 0;
+    std::string driverName;
+    bool gotCaps = queryWorkerCaps(sock, cpu, ramMb, driverName);
+    if (gotCaps) {
+        applyWorkerCapsLocked(node, cpu, ramMb, driverName);
     }
 
     node.persistentSock = sock;
@@ -652,8 +896,9 @@ void printClusterStatusLocked(const HostTelemetry& liveHost,
         usedRamAll += usedRam;
 
         double avgRtt = (n.completedCount > 0) ? (n.cumulativeRttMs / n.completedCount) : 0.0;
-        std::cout << "Worker " << n.id << " (:" << n.port << ") ["
+        std::cout << "Worker " << n.id << " (" << n.host << ":" << n.port << ") ["
                   << (n.connected ? "ONLINE" : "OFFLINE") << "] "
+                  << "[" << n.driverName << "] "
                   << "CPU: " << usedCpu << "/" << n.totalCpu << " (" << n.freeCpu << " free) | "
                   << "RAM: " << usedRam << "/" << n.totalRamMb << " MB (" << n.freeRamMb << " free) | "
                   << "Active=" << n.activeTasks.size();
@@ -738,9 +983,9 @@ void recordIpcHopLocked(const Workload& wl,
     if (wl.ipcDependencyId <= 0) return;
     int parentNodeId = findNodeOfWorkloadLocked(wl.ipcDependencyId, history);
     int parentIdx = (parentNodeId != -1) ? findClusterIndexByIdLocked(nodes, parentNodeId) : -1;
-    if (parentIdx >= 0 && parentIdx < 3 && chosenIdx < 3) {
+    if (parentIdx >= 0) {
         depCount++;
-        hopSum += static_cast<unsigned long long>(ADJACENCY_MATRIX[parentIdx][chosenIdx]);
+        hopSum += static_cast<unsigned long long>(getHopDistance(static_cast<size_t>(parentIdx), chosenIdx));
     }
 }
 
@@ -760,7 +1005,17 @@ void stepRoundRobinShadowLocked(const std::vector<WorkerNode>& liveCluster) {
         }
     } else {
         for (size_t i = 0; i < liveCluster.size(); ++i) {
-            gRrShadow.cluster[i].connected = liveCluster[i].connected;
+            WorkerNode& rrNode = gRrShadow.cluster[i];
+            rrNode.connected = liveCluster[i].connected;
+            rrNode.host = liveCluster[i].host;
+            rrNode.port = liveCluster[i].port;
+            if (rrNode.activeTasks.empty() &&
+                (rrNode.totalCpu != liveCluster[i].totalCpu || rrNode.totalRamMb != liveCluster[i].totalRamMb)) {
+                rrNode.totalCpu = liveCluster[i].totalCpu;
+                rrNode.totalRamMb = liveCluster[i].totalRamMb;
+                rrNode.freeCpu = liveCluster[i].totalCpu;
+                rrNode.freeRamMb = liveCluster[i].totalRamMb;
+            }
         }
     }
 
@@ -827,8 +1082,81 @@ void stepRoundRobinShadowLocked(const std::vector<WorkerNode>& liveCluster) {
     }
 }
 
+size_t pendingLiveQueueSizeLocked(const ClusterSharedState& shared) {
+    return (gSchedulerMode == SchedulerMode::RoundRobin)
+        ? shared.liveRrQueue->size()
+        : shared.pq->size();
+}
+
+const Workload* peekHeadLiveQueueLocked(const ClusterSharedState& shared) {
+    if (gSchedulerMode == SchedulerMode::RoundRobin) {
+        return shared.liveRrQueue->empty() ? nullptr : &shared.liveRrQueue->front();
+    }
+    return shared.pq->empty() ? nullptr : &shared.pq->top();
+}
+
+void switchSchedulerModeLocked(ClusterSharedState& shared, SchedulerMode nextMode) {
+    if (gSchedulerMode == nextMode) return;
+    if (nextMode == SchedulerMode::RoundRobin) {
+        while (!shared.pq->empty()) {
+            shared.liveRrQueue->push_back(shared.pq->top());
+            shared.pq->pop();
+        }
+    } else {
+        while (!shared.liveRrQueue->empty()) {
+            shared.pq->push(shared.liveRrQueue->front());
+            shared.liveRrQueue->pop_front();
+        }
+    }
+    gSchedulerMode = nextMode;
+    WakeAllConditionVariable(&gWorkCv);
+}
+
+void resetClusterMetricsLocked(ClusterSharedState& shared) {
+    gRrShadow.pending.clear();
+    gRrShadow.activeRuns.clear();
+    gRrShadow.placementHistory.clear();
+    gRrShadow.cursor = 0;
+    gRrShadow.completedCount = 0;
+    gRrShadow.rejectedCount = 0;
+    gRrShadow.metricSamples = 0;
+    gRrShadow.sumBfdFrag = 0.0;
+    gRrShadow.sumRrFrag = 0.0;
+    gRrShadow.peakBfdFrag = 0.0;
+    gRrShadow.peakRrFrag = 0.0;
+    gRrShadow.peakBfdStrandedRamMb = 0;
+    gRrShadow.peakRrStrandedRamMb = 0;
+    gRrShadow.bfdDepCount = 0;
+    gRrShadow.bfdHopSum = 0;
+    gRrShadow.rrDepCount = 0;
+    gRrShadow.rrHopSum = 0;
+
+    for (auto& n : gRrShadow.cluster) {
+        n.freeCpu = n.totalCpu;
+        n.freeRamMb = n.totalRamMb;
+        n.activeTasks.clear();
+        syncWorkerHeadAliasesLocked(n);
+        n.completedCount = 0;
+        n.rejectedCount = 0;
+        n.cumulativeRttMs = 0.0;
+    }
+
+    for (auto& n : *shared.cluster) {
+        n.completedCount = 0;
+        n.rejectedCount = 0;
+        n.cumulativeRttMs = 0.0;
+    }
+
+    gLiveRrCursor = 0;
+    gLogRingBuffer.clear();
+}
+
 void enqueueWorkloadLocked(ClusterSharedState& shared, const Workload& wl) {
-    shared.pq->push(wl);
+    if (gSchedulerMode == SchedulerMode::RoundRobin) {
+        shared.liveRrQueue->push_back(wl);
+    } else {
+        shared.pq->push(wl);
+    }
     gRrShadow.pending.push_back(wl);
     stepRoundRobinShadowLocked(*shared.cluster);
     WakeAllConditionVariable(&gWorkCv);
@@ -836,17 +1164,17 @@ void enqueueWorkloadLocked(ClusterSharedState& shared, const Workload& wl) {
 
 json buildClusterStateJsonLocked(const HostTelemetry& liveHost, const ClusterSharedState& shared) {
     const auto& cluster = *shared.cluster;
-    const auto& pq = *shared.pq;
 
     stepRoundRobinShadowLocked(cluster);
 
-    const Workload* bfdHead = pq.empty() ? nullptr : &pq.top();
+    size_t liveQueueDepth = pendingLiveQueueSizeLocked(shared);
+    const Workload* bfdHead = peekHeadLiveQueueLocked(shared);
     const Workload* rrHead = gRrShadow.pending.empty() ? nullptr : &gRrShadow.pending.front();
     ClusterMetricsSummary bfdMetrics = computeClusterMetricsLocked(cluster, bfdHead);
     ClusterMetricsSummary rrMetrics = computeClusterMetricsLocked(gRrShadow.cluster, rrHead);
 
     bool anyActivity = (bfdMetrics.usedCpu > 0 || rrMetrics.usedCpu > 0 ||
-                        !pq.empty() || !gRrShadow.pending.empty());
+                        liveQueueDepth > 0 || !gRrShadow.pending.empty());
     if (anyActivity) {
         gRrShadow.metricSamples++;
         gRrShadow.sumBfdFrag += bfdMetrics.fragmentationIndex;
@@ -891,7 +1219,10 @@ json buildClusterStateJsonLocked(const HostTelemetry& liveHost, const ClusterSha
 
         nodesJson.push_back({
             {"id", n.id},
+            {"host", n.host},
             {"port", n.port},
+            {"capsSynced", n.capsSynced},
+            {"driverName", n.driverName},
             {"totalCpu", n.totalCpu},
             {"freeCpu", n.freeCpu},
             {"usedCpu", nUsedCpu},
@@ -942,7 +1273,9 @@ json buildClusterStateJsonLocked(const HostTelemetry& liveHost, const ClusterSha
             {"memLoadPct", static_cast<unsigned long long>(liveHost.memLoadPct)}
         }},
         {"nodes", nodesJson},
-        {"queueDepth", pq.size()},
+        {"queueDepth", liveQueueDepth},
+        {"multiVmMode", gMultiVmMode},
+        {"activeScheduler", schedulerModeStr(gSchedulerMode)},
         {"totalCpu", bfdMetrics.totalCpu},
         {"freeCpu", bfdMetrics.freeCpu},
         {"usedCpu", bfdMetrics.usedCpu},
@@ -966,7 +1299,7 @@ json buildClusterStateJsonLocked(const HostTelemetry& liveHost, const ClusterSha
                 {"strandedRamMb", bfdMetrics.strandedRamMb},
                 {"peakStrandedRamMb", gRrShadow.peakBfdStrandedRamMb},
                 {"avgIpcHops", bfdAvgHops},
-                {"queueDepth", pq.size()},
+                {"queueDepth", liveQueueDepth},
                 {"completedCount", totalCompleted}
             }},
             {"roundRobin", {
@@ -1089,7 +1422,7 @@ DWORD WINAPI taskExecutionThreadProc(LPVOID param) {
     const Workload& wl = arg.wl;
 
     SOCKET sock = INVALID_SOCKET;
-    bool connectedOk = tryConnectLoopback(arg.workerPort, sock);
+    bool connectedOk = tryConnectHost(arg.workerHost, arg.workerPort, sock, 2500);
     bool sentOk = false;
     std::string reply;
 
@@ -1174,7 +1507,7 @@ DWORD WINAPI taskExecutionThreadProc(LPVOID param) {
                               "COMPLETED", "OK", reply);
 
         std::cout << "\n[DONE] WL " << wl.id << " -> Worker " << arg.workerId
-                  << " (:" << arg.workerPort << ") | RTT=" << std::fixed
+                  << " (" << arg.workerHost << ":" << arg.workerPort << ") | RTT=" << std::fixed
                   << std::setprecision(2) << rttMs << " ms | " << reply << "\n> ";
         std::cout.flush();
         WakeAllConditionVariable(&gWorkCv);
@@ -1186,29 +1519,53 @@ DWORD WINAPI taskExecutionThreadProc(LPVOID param) {
 DWORD WINAPI schedulerThreadProc(LPVOID param) {
     ClusterSharedState* shared = static_cast<ClusterSharedState*>(param);
     auto& pq = *shared->pq;
+    auto& rrQueue = *shared->liveRrQueue;
     auto& cluster = *shared->cluster;
     auto& placementHistory = *shared->placementHistory;
 
     while (gRunning.load()) {
-        std::vector<std::pair<size_t, int>> toReconnect;
+        std::vector<std::tuple<size_t, std::string, int>> toReconnect;
         {
             LockGuardCS lock(&gStateCs);
             for (size_t i = 0; i < cluster.size(); ++i) {
-                if (!cluster[i].connected || cluster[i].persistentSock == INVALID_SOCKET) {
-                    toReconnect.push_back({i, cluster[i].port});
+                WorkerNode& node = cluster[i];
+                if (node.connected && node.persistentSock != INVALID_SOCKET && !isSocketAlive(node.persistentSock)) {
+                    closesocket(node.persistentSock);
+                    node.persistentSock = INVALID_SOCKET;
+                    node.connected = false;
+                    std::cout << "\n[CN] Worker " << node.id << " (" << node.host << ":" << node.port
+                              << ") went OFFLINE.\n> ";
+                    std::cout.flush();
+                }
+                if (!node.connected || node.persistentSock == INVALID_SOCKET) {
+                    toReconnect.emplace_back(i, node.host, node.port);
                 }
             }
         }
 
         for (const auto& item : toReconnect) {
             if (!gRunning.load()) break;
+            size_t i = std::get<0>(item);
+            const std::string& host = std::get<1>(item);
+            int port = std::get<2>(item);
             SOCKET probeSock = INVALID_SOCKET;
-            if (tryConnectLoopback(item.second, probeSock)) {
+            if (tryConnectHost(host, port, probeSock, 800)) {
+                int capsCpu = 0, capsRam = 0;
+                std::string driverName;
+                bool gotCaps = queryWorkerCaps(probeSock, capsCpu, capsRam, driverName);
+
                 LockGuardCS lock(&gStateCs);
-                WorkerNode& node = cluster[item.first];
+                WorkerNode& node = cluster[i];
                 if (gRunning.load() && (!node.connected || node.persistentSock == INVALID_SOCKET)) {
                     node.persistentSock = probeSock;
                     node.connected = true;
+                    if (gotCaps) {
+                        applyWorkerCapsLocked(node, capsCpu, capsRam, driverName);
+                    }
+                    std::cout << "\n[CN] Worker " << node.id << " (" << node.host << ":" << node.port
+                              << ") [ONLINE] [" << node.driverName << "] -> "
+                              << node.totalCpu << " CPU, " << node.totalRamMb << " MB RAM\n> ";
+                    std::cout.flush();
                 } else {
                     closesocket(probeSock);
                 }
@@ -1219,10 +1576,14 @@ DWORD WINAPI schedulerThreadProc(LPVOID param) {
             LockGuardCS lock(&gStateCs);
             reapFinishedTaskThreadsLocked();
 
-            while (gRunning.load() && !pq.empty()) {
-                Workload topWl = pq.top();
+            while (gRunning.load()) {
+                bool isRrMode = (gSchedulerMode == SchedulerMode::RoundRobin);
+                if (isRrMode ? rrQueue.empty() : pq.empty()) break;
+
+                Workload topWl = isRrMode ? rrQueue.front() : pq.top();
                 if (exceedsTotalClusterCapacityLocked(topWl, cluster)) {
-                    pq.pop();
+                    if (isRrMode) rrQueue.pop_front();
+                    else pq.pop();
                     if (!cluster.empty()) cluster[0].rejectedCount++;
                     logAllocationTxLocked(topWl.id, topWl.ipcDependencyId, 0,
                                           topWl.reqCpu, topWl.reqRamMb, 0.0,
@@ -1233,33 +1594,54 @@ DWORD WINAPI schedulerThreadProc(LPVOID param) {
                     continue;
                 }
 
-                std::vector<Workload> skipped;
                 Workload chosen{};
-                bool foundRunnable = false;
+                int bestIdx = -1;
 
-                while (!pq.empty()) {
-                    Workload cand = pq.top();
-                    pq.pop();
-                    if (anyNodeCanFitLocked(cand, cluster)) {
-                        chosen = cand;
-                        foundRunnable = true;
+                if (isRrMode) {
+                    // Pure FIFO Round-Robin across connected worker VMs (no priority sort, no Best-Fit, no 1-hop filter).
+                    size_t nCount = cluster.size();
+                    for (size_t offset = 0; offset < nCount; ++offset) {
+                        size_t candIdx = (gLiveRrCursor + offset) % nCount;
+                        const WorkerNode& cand = cluster[candIdx];
+                        if (cand.connected && cand.freeCpu >= topWl.reqCpu && cand.freeRamMb >= topWl.reqRamMb) {
+                            bestIdx = static_cast<int>(candIdx);
+                            gLiveRrCursor = (candIdx + 1) % nCount;
+                            break;
+                        }
+                    }
+                    if (bestIdx < 0) {
+                        break; // FIFO head-of-line blocking under Round-Robin
+                    }
+                    chosen = topWl;
+                    rrQueue.pop_front();
+                } else {
+                    std::vector<Workload> skipped;
+                    bool foundRunnable = false;
+
+                    while (!pq.empty()) {
+                        Workload cand = pq.top();
+                        pq.pop();
+                        if (anyNodeCanFitLocked(cand, cluster)) {
+                            chosen = cand;
+                            foundRunnable = true;
+                            break;
+                        }
+                        skipped.push_back(cand);
+                    }
+
+                    for (const auto& item : skipped) {
+                        pq.push(item);
+                    }
+
+                    if (!foundRunnable) {
                         break;
                     }
-                    skipped.push_back(cand);
-                }
 
-                for (const auto& item : skipped) {
-                    pq.push(item);
-                }
-
-                if (!foundRunnable) {
-                    break;
-                }
-
-                int bestIdx = selectBestNodeIndexLocked(chosen, cluster, placementHistory, true);
-                if (bestIdx < 0 || static_cast<size_t>(bestIdx) >= cluster.size()) {
-                    pq.push(chosen);
-                    break;
+                    bestIdx = selectBestNodeIndexLocked(chosen, cluster, placementHistory, true);
+                    if (bestIdx < 0 || static_cast<size_t>(bestIdx) >= cluster.size()) {
+                        pq.push(chosen);
+                        break;
+                    }
                 }
 
                 size_t idx = static_cast<size_t>(bestIdx);
@@ -1275,9 +1657,10 @@ DWORD WINAPI schedulerThreadProc(LPVOID param) {
 
                 logAllocationTxLocked(chosen.id, chosen.ipcDependencyId, node.id,
                                       chosen.reqCpu, chosen.reqRamMb, 0.0,
-                                      "DISPATCHED", "OK", "Sent to worker");
+                                      "DISPATCHED", "OK",
+                                      isRrMode ? "Sent to worker (RR)" : "Sent to worker (BFD)");
 
-                auto* taskArg = new TaskExecArg{shared, idx, chosen, node.id, node.port};
+                auto* taskArg = new TaskExecArg{shared, idx, chosen, node.id, node.host, node.port};
                 HANDLE hTask = CreateThread(nullptr, 0, taskExecutionThreadProc, taskArg, 0, nullptr);
                 if (hTask) {
                     gTaskThreads.push_back(hTask);
@@ -1292,7 +1675,8 @@ DWORD WINAPI schedulerThreadProc(LPVOID param) {
                         }
                     }
                     syncWorkerHeadAliasesLocked(node);
-                    pq.push(chosen);
+                    if (isRrMode) rrQueue.push_front(chosen);
+                    else pq.push(chosen);
                     break;
                 }
             }
@@ -1468,10 +1852,48 @@ DWORD WINAPI httpServerThreadProc(LPVOID param) {
         }).dump(), "application/json");
     });
 
-    std::cout << "[HTTP] Web telemetry server listening on http://0.0.0.0:8080 (serving ./web)\n";
-    if (!svr->listen("0.0.0.0", 8080)) {
+    svr->Post("/api/scheduler", [shared](const httplib::Request& req, httplib::Response& res) {
+        try {
+            json body = json::parse(req.body);
+            std::string mode = body.value("mode", "");
+            SchedulerMode nextMode = SchedulerMode::BFD;
+            if (mode == "rr" || mode == "round_robin" || mode == "round-robin") {
+                nextMode = SchedulerMode::RoundRobin;
+            } else if (mode == "bfd") {
+                nextMode = SchedulerMode::BFD;
+            } else {
+                res.status = 400;
+                res.set_content(json({{"error", "Expected mode 'bfd' or 'rr'"}}).dump(), "application/json");
+                return;
+            }
+            {
+                LockGuardCS lock(&gStateCs);
+                switchSchedulerModeLocked(*shared, nextMode);
+            }
+            res.set_content(json({
+                {"status", "ok"},
+                {"activeScheduler", schedulerModeStr(nextMode)}
+            }).dump(), "application/json");
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(json({{"error", std::string("Invalid JSON: ") + ex.what()}}).dump(),
+                            "application/json");
+        }
+    });
+
+    svr->Post("/api/reset", [shared](const httplib::Request&, httplib::Response& res) {
+        {
+            LockGuardCS lock(&gStateCs);
+            resetClusterMetricsLocked(*shared);
+        }
+        res.set_content(json({{"status", "reset"}}).dump(), "application/json");
+    });
+
+    std::cout << "[HTTP] Web telemetry server listening on http://" << arg->bindHost << ":" << arg->port
+              << " (serving " << webDir << ")\n";
+    if (!svr->listen(arg->bindHost, arg->port)) {
         if (gRunning.load()) {
-            std::cerr << "[HTTP] Failed to bind HTTP server on port 8080.\n";
+            std::cerr << "[HTTP] Failed to bind HTTP server on " << arg->bindHost << ":" << arg->port << ".\n";
         }
     }
     return 0;
@@ -1479,7 +1901,53 @@ DWORD WINAPI httpServerThreadProc(LPVOID param) {
 
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    std::vector<std::pair<std::string, int>> configuredEndpoints;
+    std::string configPath;
+    std::string httpBindHost = "0.0.0.0";
+    int httpPort = 8080;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--nodes" && i + 1 < argc) {
+            configuredEndpoints = parseNodesCsv(argv[++i]);
+        } else if (arg.rfind("--nodes=", 0) == 0) {
+            configuredEndpoints = parseNodesCsv(arg.substr(8));
+        } else if (arg == "--config" && i + 1 < argc) {
+            configPath = argv[++i];
+        } else if (arg.rfind("--config=", 0) == 0) {
+            configPath = arg.substr(9);
+        } else if (arg == "--scheduler" && i + 1 < argc) {
+            std::string m = argv[++i];
+            gSchedulerMode = (m == "rr" || m == "round-robin" || m == "round_robin")
+                ? SchedulerMode::RoundRobin : SchedulerMode::BFD;
+        } else if (arg.rfind("--scheduler=", 0) == 0) {
+            std::string m = arg.substr(12);
+            gSchedulerMode = (m == "rr" || m == "round-robin" || m == "round_robin")
+                ? SchedulerMode::RoundRobin : SchedulerMode::BFD;
+        } else if (arg == "--http-bind" && i + 1 < argc) {
+            httpBindHost = argv[++i];
+        } else if (arg == "--http-port" && i + 1 < argc) {
+            int p = std::atoi(argv[++i]);
+            if (p > 0 && p <= 65535) httpPort = p;
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: master.exe [--nodes ip1:port1,ip2:port2,...] [--config nodes.conf] "
+                      << "[--scheduler bfd|rr] [--http-bind 0.0.0.0] [--http-port 8080]\n";
+            return 0;
+        }
+    }
+
+    if (!configPath.empty()) {
+        auto fileNodes = loadNodesFromFile(configPath);
+        if (!fileNodes.empty()) {
+            configuredEndpoints = std::move(fileNodes);
+        } else {
+            std::cerr << "[MASTER] Warning: no valid endpoints loaded from '" << configPath << "'.\n";
+        }
+    }
+
+    gMultiVmMode = !configuredEndpoints.empty();
+
     InitializeCriticalSection(&gStateCs);
     InitializeConditionVariable(&gWorkCv);
     loadMySqlRuntime();
@@ -1498,29 +1966,39 @@ int main() {
               << " | Physical RAM: " << initialHost.availPhysMb << " MB free / "
               << initialHost.totalPhysMb << " MB total\n";
 
-    std::vector<WorkerNode> cluster = buildClusterFromRealLaptop(initialHost);
+    std::vector<WorkerNode> cluster = gMultiVmMode
+        ? buildClusterFromEndpoints(configuredEndpoints)
+        : buildClusterFromRealLaptop(initialHost);
+
+    std::cout << "[CLUSTER] Mode: " << (gMultiVmMode ? "MULTI-VM (remote CAPS auto-discovery)" : "SINGLE-HOST (25/25/50 split)")
+              << " | Active Scheduler: " << (gSchedulerMode == SchedulerMode::RoundRobin ? "ROUND-ROBIN (RR)" : "BEST-FIT DECREASING (BFD)")
+              << "\n";
 
     for (auto& node : cluster) {
         connectWorker(node);
-        std::cout << "[CN] Worker " << node.id << " (127.0.0.1:" << node.port << ") ["
-                  << (node.connected ? "ONLINE" : "OFFLINE") << "] -> "
-                  << node.totalCpu << " CPU, " << node.totalRamMb << " MB RAM\n";
+        std::cout << "[CN] Worker " << node.id << " (" << node.host << ":" << node.port << ") ["
+                  << (node.connected ? "ONLINE" : "OFFLINE") << "] [" << node.driverName << "] -> "
+                  << node.totalCpu << " CPU, " << node.totalRamMb << " MB RAM"
+                  << (node.capsSynced ? " (CAPS synced)" : "") << "\n";
     }
 
     std::vector<std::pair<int, int>> placementHistory;
     std::priority_queue<Workload> pq;
+    std::deque<Workload> liveRrQueue;
 
-    ClusterSharedState sharedState{&pq, &cluster, &placementHistory};
+    ClusterSharedState sharedState{&pq, &liveRrQueue, &cluster, &placementHistory};
     HANDLE schedulerThread = CreateThread(nullptr, 0, schedulerThreadProc, &sharedState, 0, nullptr);
 
     httplib::Server httpServer;
-    HttpThreadArg httpArg{&sharedState, &httpServer};
+    HttpThreadArg httpArg{&sharedState, &httpServer, httpBindHost, httpPort};
     HANDLE httpThread = CreateThread(nullptr, 0, httpServerThreadProc, &httpArg, 0, nullptr);
 
-    std::cout << "\nLive Commands (CLI + Web Dashboard at http://localhost:8080):\n"
+    std::cout << "\nLive Commands (CLI + Web Dashboard at http://localhost:" << httpPort << "):\n"
               << "  submit <cpu> <ram_mb> [dep_wl_id] [dur_sec]  -> Queue a live OS workload\n"
-              << "  sample                                       -> Create workload from live laptop CPU/RAM load\n"
-              << "  status                                       -> Show real host + worker pool status\n"
+              << "  sample                                       -> Create workload from live host CPU/RAM load\n"
+              << "  mode <bfd|rr>                                -> Switch live scheduler (BFD vs Round-Robin)\n"
+              << "  reset                                        -> Reset metrics & ring buffer\n"
+              << "  status                                       -> Show host + worker pool status\n"
               << "  quit                                         -> Shutdown cleanly\n\n";
 
     std::string line;
@@ -1539,7 +2017,27 @@ int main() {
         } else if (cmd == "status") {
             HostTelemetry snap = queryLiveHostTelemetry();
             LockGuardCS lock(&gStateCs);
-            printClusterStatusLocked(snap, cluster, pq.size());
+            printClusterStatusLocked(snap, cluster, pendingLiveQueueSizeLocked(sharedState));
+        } else if (cmd == "mode") {
+            std::string m;
+            iss >> m;
+            if (m != "bfd" && m != "rr") {
+                std::cout << "Usage: mode <bfd|rr>\n";
+                continue;
+            }
+            SchedulerMode next = (m == "rr") ? SchedulerMode::RoundRobin : SchedulerMode::BFD;
+            {
+                LockGuardCS lock(&gStateCs);
+                switchSchedulerModeLocked(sharedState, next);
+            }
+            std::cout << "[SCHEDULER] Switched live scheduler to "
+                      << (next == SchedulerMode::RoundRobin ? "ROUND-ROBIN (RR)" : "BEST-FIT DECREASING (BFD)") << "\n";
+        } else if (cmd == "reset") {
+            {
+                LockGuardCS lock(&gStateCs);
+                resetClusterMetricsLocked(sharedState);
+            }
+            std::cout << "[METRICS] Reset comparison metrics, counters, and ring buffer.\n";
         } else if (cmd == "sample") {
             HostTelemetry snap = queryLiveHostTelemetry();
             int sampledCpu = std::max(1, static_cast<int>((snap.cpuBusyPct / 100.0) * snap.logicalCpus / 2.0));
@@ -1575,7 +2073,7 @@ int main() {
             std::cout << "[QUEUED] WL " << newId << " (CPU=" << cpu << ", RAM=" << ramMb
                       << " MB, DEP=" << dep << ", DUR=" << durSec << "s)\n";
         } else {
-            std::cout << "Unknown command. Use: submit <cpu> <ram_mb> [dep_wl_id] [dur_sec], sample, status, quit\n";
+            std::cout << "Unknown command. Use: submit <cpu> <ram_mb> [dep_wl_id] [dur_sec], sample, mode <bfd|rr>, reset, status, quit\n";
         }
     }
 

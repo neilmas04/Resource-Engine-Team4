@@ -69,6 +69,14 @@
             class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition cursor-pointer">
             Sample Live Host Load
           </button>
+          <button id="btn-toggle-scheduler" type="button"
+            class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-600/90 hover:bg-amber-500 text-white transition cursor-pointer">
+            Mode: BFD + 1-Hop
+          </button>
+          <button id="btn-reset-metrics" type="button"
+            class="px-3 py-2 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 transition cursor-pointer">
+            Reset Metrics
+          </button>
         </div>
       </div>
 
@@ -141,7 +149,7 @@
       <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
         <div class="flex items-center justify-between text-xs text-slate-400 font-medium">
           <span>Average TCP RTT</span>
-          <span class="font-mono text-indigo-400">LOOPBACK</span>
+          <span id="kpi-rtt-mode" class="font-mono text-indigo-400">LOOPBACK</span>
         </div>
         <div id="kpi-rtt" class="mt-2 text-2xl font-bold font-mono text-indigo-300">0.0 ms</div>
         <div id="kpi-completed" class="mt-2 text-[11px] text-slate-400 font-mono">Completed: 0 | Rejected: 0</div>
@@ -211,7 +219,7 @@
             1-Hop Adjacency Matrix: Node 1 &harr; Node 2 (1 hop), Node 2 &harr; Node 3 (1 hop), Node 1 &harr; Node 3 (2 hops)
           </p>
         </div>
-        <div class="flex items-center gap-2 text-[11px] font-mono text-slate-400 bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-lg">
+        <div id="topology-pill" class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400 bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-lg">
           <span class="text-cyan-400">N1 (:9001)</span>
           <span>&mdash;[1 hop]&mdash;</span>
           <span class="text-indigo-400 font-semibold">N2 (:9002 Hub)</span>
@@ -341,9 +349,13 @@
                 <div>
                   <div class="flex items-center gap-2">
                     <h3 class="text-base font-bold text-white">Node ${n.id}</h3>
-                    <span class="text-xs font-mono text-slate-400">:${n.port}</span>
+                    <span class="text-xs font-mono text-slate-400">${escapeHtml(n.host || '127.0.0.1')}:${n.port}</span>
                   </div>
-                  <div class="text-xs text-slate-400 mt-0.5">${meta.role}</div>
+                  <div class="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
+                    <span>${meta.role}</span>
+                    <span class="px-1.5 py-0 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono text-cyan-300">${escapeHtml(n.driverName || 'NATIVE')}</span>
+                    ${n.capsSynced ? '<span class="px-1.5 py-0 rounded bg-emerald-950/60 border border-emerald-700/50 text-[10px] font-mono text-emerald-300">VM CAPS</span>' : ''}
+                  </div>
                 </div>
                 ${onlineBadge}
               </div>
@@ -482,7 +494,27 @@
         document.getElementById('kpi-active-pids').textContent = activePids.length > 0 ? `PIDs: ${activePids.join(', ')}` : 'PIDs: none';
 
         document.getElementById('kpi-rtt').textContent = `${Number(data.avgClusterRttMs || 0).toFixed(1)} ms`;
+        document.getElementById('kpi-rtt-mode').textContent = data.multiVmMode ? 'MULTI-VM TCP' : 'LOOPBACK';
         document.getElementById('kpi-completed').textContent = `Completed: ${data.totalCompleted ?? 0} | Rejected: ${data.totalRejected ?? 0}`;
+
+        const activeSched = data.activeScheduler || 'bfd';
+        const schedBtn = document.getElementById('btn-toggle-scheduler');
+        if (activeSched === 'rr') {
+          schedBtn.textContent = 'Mode: Round-Robin (Live)';
+          schedBtn.className = 'px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white transition cursor-pointer';
+        } else {
+          schedBtn.textContent = 'Mode: BFD + 1-Hop';
+          schedBtn.className = 'px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-600 text-white transition cursor-pointer';
+        }
+
+        const pill = document.getElementById('topology-pill');
+        if (nodes.length > 0) {
+          const colors = ['text-cyan-400', 'text-indigo-400 font-semibold', 'text-emerald-400'];
+          pill.innerHTML = nodes.map((n, idx) => {
+            const label = `N${n.id} (${escapeHtml(n.host || '127.0.0.1')}:${n.port}${n.id === 2 ? ' Hub' : ''})`;
+            return `<span class="${colors[idx % colors.length]}">${label}</span>`;
+          }).join('<span>&mdash;[1 hop]&mdash;</span>');
+        }
 
         const cmp = data.comparison || {};
         const bfd = cmp.bfd || {};
@@ -616,6 +648,37 @@
         pollLogs();
       } catch (err) {
         showToast(`Sample failed: ${err.message}`, false);
+      }
+    });
+
+    document.getElementById('btn-toggle-scheduler').addEventListener('click', async () => {
+      const current = (lastClusterState && lastClusterState.activeScheduler) || 'bfd';
+      const next = current === 'bfd' ? 'rr' : 'bfd';
+      try {
+        const res = await fetch('/api/scheduler', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: next })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast(`Switched live scheduler to ${next === 'rr' ? 'ROUND-ROBIN (FIFO)' : 'BFD + 1-Hop Locality'}`);
+        pollClusterState();
+      } catch (err) {
+        showToast(`Scheduler switch failed: ${err.message}`, false);
+      }
+    });
+
+    document.getElementById('btn-reset-metrics').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/reset', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast('Reset comparison metrics, counters, and memory log buffer.');
+        pollClusterState();
+        pollLogs();
+      } catch (err) {
+        showToast(`Reset failed: ${err.message}`, false);
       }
     });
 
